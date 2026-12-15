@@ -1,0 +1,8 @@
+/target/
+/.tools/
+.DS_Store
+/.voxa-signing-identity
+
+/.voxa-signing-identity.previous
+
+/tests/tear/node_modules/

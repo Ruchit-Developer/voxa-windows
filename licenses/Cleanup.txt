@@ -1,0 +1,8 @@
+Hex CleanupTagger v3.1 for macOS, by Anomaly, based on jhu-clsp/ettin-encoder-32m.
+https://github.com/anomalyco/hex/releases/tag/model-cleanup-tagger-3
+Apache License 2.0 (Apache-2.0.txt). Core ML package compiled by Xcode.
+Tokenizer, atom splitting, CRF inference, decoding, deletion guards, rendering,
+inverse text normalization, spoken commands, vocabulary matching and selected
+tests adapted from https://github.com/anomalyco/hex/tree/v3.8.1 under the MIT
+license (Hex-MIT.txt). Voxa targets Parakeet, uses ICU for NFC and NFKD,
+extends spoken symbols and currency handling, and integrates local preferences.

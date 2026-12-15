@@ -1,0 +1,6 @@
+{
+  "name": "voxa-tear",
+  "private": true,
+  "scripts": { "test": "bash build.sh && tear test" },
+  "devDependencies": { "@anomaly/tear": "0.3.1" }
+}
