@@ -469,6 +469,25 @@ static void preferencesTests(void) {
     char *spanish=prepare_text("hola cómo estás","es",&stage);
     assert(stage==ApplyRules && sessionMode==LiteralMode && !strcmp(spanish,"hola cómo estás"));
     free(spanish);
+    for (NSArray *example in @[@[@"es",@"cómo estás",@"¿Cómo estás?"],
+            @[@"fr",@"bonjour ,mon ami !",@"Bonjour, mon ami !"],
+            @[@"de",@"guten Morgen ,Anna",@"Guten Morgen, Anna."],
+            @[@"de",@"wie geht es dir",@"Wie geht es dir?"],
+            @[@"es",@"dónde estás.",@"¿Dónde estás?"],
+            @[@"hi",@"नमस्ते दुनिया.",@"नमस्ते दुनिया।"],
+            @[@"xx",@"hello ,world",@"hello ,world"],@[@"es",@"foo@example.com",@"foo@example.com"]]) {
+        for (NSInteger mode=CleanMode;mode<=LiteralMode;mode++) {
+            sessionMode=mode;
+            char *out=prepare_text([example[1] UTF8String],[example[0] UTF8String],&stage);
+            assert(stage==ApplyRules && out && !strcmp(out,[example[mode==LiteralMode ? 1 : 2] UTF8String]));
+            free(out);
+        }
+    }
+    [prefs() registerDefaults:@{@"dictionary":@"zo cheel => Xochitl\nKubernetes",@"learned":@"cube => Kubernetes"}];
+    char *terms=speech_vocabulary();
+    assert(strstr(terms,"Xochitl") && strstr(terms,"Kubernetes") && !strstr(terms,"zo cheel"));
+    free(terms);
+    [prefs() registerDefaults:@{@"dictionary":@"",@"learned":@""}];
     sessionMode=CleanMode;
     puts("Retention, timing, comparison and multilingual checks passed");
     intelligenceTests(store);

@@ -345,7 +345,10 @@ static void refreshDictation(void) {
         if (error) loginNote.stringValue=error.localizedDescription;
     }
 }
-- (void)model:(NSButton *)sender { changeModel(sender); }
+- (void)model:(NSButton *)sender {
+    if (sender.tag==15 && speech_index()==CustomSpeech) chooseGGUF();
+    else changeModel(sender);
+}
 - (void)textDidChange:(NSNotification *)note {
     ruleNote[note.object==editors[1]].stringValue=@"Unsaved changes";
 }

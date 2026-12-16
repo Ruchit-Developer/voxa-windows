@@ -27,7 +27,7 @@ Use the app bundle so macOS sees the microphone usage description. The command a
 | Esc | Cancel |
 | Control + Shift + V | Paste the last completed dictation again |
 
-In the default Hold mode, tap Fn briefly or use it with another key to skip dictation. Voxa waits 120 ms before starting. If Fn opens emoji or switches languages, set “Press 🌐 key to” to “Do Nothing” in System Settings → Keyboard. Use a keyboard that exposes Fn to macOS. Both modes stop after three minutes. Open **Voxa → Settings** from the menu bar.
+In the default Hold mode, tap Fn briefly or use it with another key to skip dictation. Voxa waits 120 ms before starting. If Fn opens emoji or switches languages, set “Press 🌐 key to” to “Do Nothing” in System Settings → Keyboard. Use a keyboard that exposes Fn to macOS. Both modes can continue beyond three minutes. Stop to deliver the complete text once, or press Esc to discard the entire dictation. Open **Voxa → Settings** from the menu bar.
 
 - **Home** shows the shortcut, live status, microphone, activity totals and searchable dictations grouped by date. Click Copy beside a saved entry or Copy last dictation for the current replay. Use **Shortcuts** for recording, cancellation and replay keys.
 - **Settings** (Command + comma) lets you select an input for the next recording. Refresh after connecting a microphone or choose System default to follow macOS. Sound cues and launch at login are off by default. Login registration requires macOS 13 or later and may require approval in System Settings.
@@ -37,7 +37,7 @@ In the default Hold mode, tap Fn briefly or use it with another key to skip dict
 
 ## Models and history
 
-Open **Models** (Command + 6) to select a speech model. Voxa verifies file sizes and SHA-256 checksums. Switching releases the previous speech session and keeps installed files. Models are stored in `~/Library/Application Support/Voxa/models`. Removing a Voxa copy leaves any Hex copy in place.
+Open **Models** (Command + 6) to select a speech model. Voxa verifies file sizes and SHA-256 checksums for catalog models. Switching releases the previous speech session and keeps installed files. Models are stored in `~/Library/Application Support/Voxa/models`. Removing a Voxa copy leaves any Hex copy in place.
 
 | Model | Download | Dictation |
 | --- | ---: | --- |
@@ -45,7 +45,20 @@ Open **Models** (Command + 6) to select a speech model. Voxa verifies file sizes
 | Whisper Base | 148 MB | Multilingual, transcribes after release |
 | Whisper Small | 488 MB | Larger multilingual option, transcribes after release |
 
-With Whisper, choose **Detect language** or select a language hint. Accuracy varies by language, recording and model. English goes through the usual cleanup path. Non-English or undetermined speech uses Literal mode with manual dictionary and snippets. English cleanup, commands and workflows are skipped.
+With Whisper, choose **Detect language** or select a language hint. Accuracy varies by language, recording and model. English goes through the usual cleanup path. Non-English dictation skips English cleanup, commands and workflows. Manual dictionary rules and snippets remain available.
+
+In **Models → Speech model → Import GGUF…**, choose a trusted local 16 kHz Parakeet or Whisper speech model compatible with transcribe.cpp. Voxa checks the GGUF directory, architecture and tensor bounds before opening the model. This checks compatibility and does not authenticate the file. One external entry is saved by path. Keep it in place for restart and idle reload. **Replace GGUF** changes the reference and **Forget GGUF** removes it. Neither modifies the original. Choose a built-in model to resume after forgetting.
+
+Dictation supplies up to 64 unique saved spellings (up to 64 UTF-16 units each) from Dictionary and learned corrections to decoders with vocabulary support. Parakeet previews remain provisional. A final pass on each segment applies vocabulary hints and can add latency. Unsupported decoders retain text corrections.
+
+**Clean** mode formats supported non-English dictation locally. Literal mode, mixed or unknown languages and unsupported languages keep the original formatting. Examples follow.
+
+| Language | Recognized | Clean |
+|---|---|---|
+| Spanish | cómo estás | ¿Cómo estás? |
+| French | bonjour ,mon ami ! | Bonjour, mon ami ! |
+| German | wie geht es dir | Wie geht es dir? |
+| Hindi | नमस्ते दुनिया. | नमस्ते दुनिया। |
 
 **Unload now** releases the speech model from memory while keeping the lightweight cleanup model available. The default keeps speech loaded. Choose 1, 5 or 15 idle minutes for automatic unloading. The next dictation or import rechecks and loads the local weights. If files are missing, use **Verify & Reload**.
 
@@ -191,7 +204,7 @@ This private build has no release feed. Running `VOXA_SIGNING_IDENTITY=- ./build
 
 ## Implementation
 
-- `src/main.rs` owns the GPUI recording indicator, session state and one model worker. The microphone supplies up to 640 samples per frame to a bounded queue. Overflow cancels delivery. Dictation sessions finalize at three minutes. Meetings continue until stopped.
+- `src/main.rs` owns the GPUI recording indicator, session state and one model worker. The microphone supplies up to 640 samples per frame to a bounded queue. Overflow cancels delivery. Dictation splits after 20 seconds at a 300 ms pause or at 28 seconds during continuous speech. Each audio frame goes to one segment. Only the final transcript grows with the recording. A forced cut can split a word. Meetings continue until stopped.
 - `src/mac.m` bridges the menu, global shortcuts, microphone permissions, 16 kHz mono Audio Queue input and paste. Voxa waits up to 1.5 seconds for modifiers to clear. With automatic paste, dictation and replay use a single Command + V event pair in every app, so browser editors receive a normal paste. It checks the destination app, window and field. Editors that expose only a window have window-level protection. Changed destinations, detected secure inputs and unverifiable targets block delivery. Automatic paste and replay mark both the temporary text and the restored clipboard as local to this Mac. Voxa restores the previous contents 150 ms after AppKit first requests the text, or after four seconds if no read is observed. A newer copy always takes precedence. AppKit cannot identify the reader, so a clipboard manager may trigger early restoration. Explicit Copy and Copy only use normal Universal Clipboard sharing. Apps can ignore paste events, and clipboard managers can retain text.
 - `src/engine.rs` checks the SHA-256 of Parakeet Unified English Q8_0 in Voxa's model directory, then Hex's. If neither matches, it downloads the pinned 731 MB GGUF from Hugging Face into `~/Library/Application Support/Voxa/models`. Speech inference uses transcribe.cpp locally. Audio is never written to disk by the dictation path. The worker converts PCM into a reusable 1,920-sample buffer and flushes the partial batch at the end of each recording.
 - `src/dashboard.h` provides the native AppKit dashboard, settings and history feed. `src/preferences.h` handles text rules, devices and local activity storage.
@@ -208,6 +221,8 @@ Run `bash tests/meeting.sh` with the verified speaker model in the build cache o
 Run `bash tests/tagger.sh` after building the debug bundle to check real model predictions and long dictations.
 
 Run `swiftc -module-cache-path target/swift-tests src/Cleanup.swift tests/CleanupTests.swift -o target/cleanup-test && target/cleanup-test` to check output validation and exercise the local model or its fallback.
+
+Run `bash tests/dictation.sh` with a local Parakeet Unified English model and the verified Whisper Base fixture in `target/ggml-base.bin`. It uses macOS speech synthesis and feeds ten minutes of audio without opening a microphone.
 
 Run `bash tests/import.sh` to check a long synthetic WAV and invalid audio. Spanish M4A and auto detection checks run when verified Whisper fixtures are present in `target/`. Run `bash tests/dashboard.sh` in a macOS desktop session to check navigation, sizing and search with synthetic history. Run `cargo test --locked` for the batching, callback and completion tests. Run `./tests/delivery.sh` to test shortcuts, text rules, history limits, statistics, paste events, clipboard restoration, focus changes, protected fields, missing permissions and held modifiers using simulated accessibility responses. For a physical replay test without microphone input, quit Voxa and launch `open target/debug/Voxa.app --args --sample-transcript`. Press Control + Shift + V in a blank TextEdit document to insert a sample. A completed dictation replaces that sample. Run `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` after a debug build to synthesize a sentence with macOS and check its streamed transcript. The smoke test uses temporary audio files and requires no microphone.
 

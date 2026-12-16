@@ -30,6 +30,22 @@ static NSArray *parseRules(NSString *source, BOOL dictionary, NSInteger *errorLi
     }];
 }
 
+// Only user-saved destination spellings, never snippets or surrounding text.
+char *speech_vocabulary(void) {
+    NSMutableOrderedSet *terms=[NSMutableOrderedSet orderedSet];
+    NSInteger line;
+    for (NSString *key in @[@"dictionary",@"learned"]) {
+        for (NSArray *pair in parseRules([prefs() stringForKey:key],YES,&line)) {
+            NSString *term=pair[1];
+            if (term.length<=64 && [term rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location==NSNotFound)
+                [terms addObject:term];
+            if (terms.count==64) break;
+        }
+        if (terms.count==64) break;
+    }
+    return strdup([[terms.array componentsJoinedByString:@"\n"] UTF8String]);
+}
+
 static NSString *expandSnippet(NSString *text, NSArray *snippets) {
     if (!snippets.count) return nil;
     NSString *phrase = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -74,13 +90,18 @@ static NSString *rewrite(NSString *text, NSArray *dictionary, NSArray *snippets)
 
 static void refreshActivity(void);
 static NSString *spokenLanguage;
-static NSString *speechName(void) {
-    NSInteger i=[prefs() integerForKey:@"speechModel"];
-    return @[@"Parakeet Unified EN",@"Whisper Base",@"Whisper Small"][i>=0 && i<=2 ? i : 0];
-}
+enum { CustomSpeech=4 };
+static NSString *pendingGGUF, *ggufError;
+static NSString *customPath(void) { return pendingGGUF ?: [prefs() stringForKey:@"customGGUF"]; }
+char *custom_path(void) { return strdup(customPath().UTF8String ?: ""); }
 int speech_index(void) {
+    if (pendingGGUF) return CustomSpeech;
     NSInteger i=[prefs() integerForKey:@"speechModel"];
-    return i>=0 && i<=2 ? (int)i : 0;
+    return (i>=0 && i<=2) || (i==CustomSpeech && customPath().length) ? (int)i : 0;
+}
+static NSString *speechName(void) {
+    if (speech_index()==CustomSpeech) return customPath().lastPathComponent;
+    return @[@"Parakeet Unified EN",@"Whisper Base",@"Whisper Small"][speech_index()];
 }
 static NSArray *languageCodes(void) {
     return @[@"",@"en",@"ar",@"bn",@"zh",@"nl",@"fr",@"de",@"gu",@"hi",@"id",@"it",@"ja",@"kn",@"ko",@"ml",@"mr",@"ne",@"fa",@"pl",@"pt",@"pa",@"ru",@"es",@"sv",@"ta",@"te",@"th",@"tr",@"uk",@"ur",@"vi"];
@@ -160,8 +181,43 @@ static NSString *prepareOutput(NSString *text,NSInteger mode,BOOL secure,int *st
     return text;
 }
 
+// Format only languages with explicit rules. Keep English tagging, editing
+// commands and workflow transformations out of this path.
+static NSString *localizedSpeech(NSString *raw, NSString *lang) {
+    if (![@[@"es",@"fr",@"de",@"hi"] containsObject:lang] || isTechnicalInput(raw,CleanMode)) return raw;
+    NSString *s=[raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!s.length) return raw;
+    s=substitute(s,@"[ \\t]+([.,?!;:।])",@"$1");
+    s=substitute(s,@"([,;:])(?=\\p{L})",@"$1 ");
+    if ([lang isEqual:@"fr"]) s=substitute(s,@"[  ]*([;:!?])",@" $1");
+    BOOL es=[lang isEqual:@"es"];
+    BOOL single=![s rangeOfString:@"[.!?] " options:NSRegularExpressionSearch].length;
+    BOOL question=single && es && ([s hasPrefix:@"¿"] || [s hasSuffix:@"?"] ||
+        [s rangeOfString:@"^(cómo|cuándo|dónde|quién|cuánto|qué)\\b" options:NSRegularExpressionSearch|NSCaseInsensitiveSearch].length);
+    if (single && [lang isEqual:@"de"])
+        question=[s rangeOfString:@"^(wie|wo|wann|warum|wer|was) +(ist|sind|hat|haben|kann|geht|wird)\\b"
+                          options:NSRegularExpressionSearch|NSCaseInsensitiveSearch].length>0;
+    BOOL exclaim=es && ([s hasPrefix:@"¡"] || [s hasSuffix:@"!"]);
+    NSUInteger first=([s hasPrefix:@"¿"] || [s hasPrefix:@"¡"]) ? 1 : 0;
+    if (s.length>first) {
+        NSRange r=[s rangeOfComposedCharacterSequenceAtIndex:first];
+        NSString *upper=[[s substringWithRange:r] uppercaseStringWithLocale:[NSLocale localeWithLocaleIdentifier:lang]];
+        s=[s stringByReplacingCharactersInRange:r withString:upper];
+    }
+    if (single && (question || exclaim) && [s hasSuffix:@"."] && ![s hasSuffix:@".."])
+        s=[s substringToIndex:s.length-1];
+    if (es && single && !first && (question || exclaim))
+        s=[(exclaim ? @"¡" : @"¿") stringByAppendingString:s];
+    if ([lang isEqual:@"hi"] && [s hasSuffix:@"."] && ![s hasSuffix:@".."])
+        return [[s substringToIndex:s.length-1] stringByAppendingString:@"।"];
+    if ([s rangeOfString:@"[\\p{L}\\p{M}\\p{N}]$" options:NSRegularExpressionSearch].length)
+        s=[s stringByAppendingString:exclaim ? @"!" : question ? @"?" : [lang isEqual:@"hi"] ? @"।" : @"."];
+    return s;
+}
+
 char *prepare_text(const char *raw,const char *lang, int *stage) {
     spokenLanguage=[NSString stringWithUTF8String:lang];
+    BOOL localized=sessionMode==CleanMode && ![spokenLanguage isEqual:@"en"];
     if (![spokenLanguage isEqual:@"en"]) {
         sessionMode=LiteralMode;
         sessionFlow=nil;
@@ -195,7 +251,9 @@ char *prepare_text(const char *raw,const char *lang, int *stage) {
             }
         }
     }
-    NSString *prepared=prepareOutput(text,sessionMode,protectedInput(),stage);
+    BOOL secure=protectedInput();
+    if (localized && !secure) text=localizedSpeech(text,spokenLanguage);
+    NSString *prepared=prepareOutput(text,sessionMode,secure,stage);
     return prepared ? strdup(prepared.UTF8String) : NULL;
 }
 
@@ -275,10 +333,14 @@ char *import_options(void) {return strdup(optionsJSON(CleanMode,nil,YES).UTF8Str
 bool model_disabled(void) { return [prefs() boolForKey:@"modelDisabled"]; }
 
 bool import_cancelled(void);
+static void refreshSpeechPicker(void);
 static void refreshModel(void) {
     modelLabel.stringValue = @[@"Checking or installing…", @"Verified  ·  Voxa copy",
         @"Verified  ·  Using Hex’s copy", @"Removed  ·  Choose Verify to set up again",
         @"Update failed  ·  Check disk space and connection"][modelStatus];
+    BOOL custom=speech_index()==CustomSpeech;
+    if (custom && modelStatus==1) modelLabel.stringValue=@"Loaded  ·  External GGUF";
+    if (modelStatus==4 && ggufError) modelLabel.stringValue=ggufError;
     BOOL available = modelStatus && !sessionBusy && !importBusy && !meetingBusy;
     BOOL ready=modelStatus==1 || modelStatus==2;
     if (ready && !resident) modelLabel.stringValue=@"Unloaded  ·  Reloads on next dictation or import";
@@ -291,7 +353,9 @@ static void refreshModel(void) {
     fileButton.enabled=importBusy ? !cancelling : (ready && available);
     fileButton.title=importBusy ? @"Cancel import" : @"Transcribe file…";
     verifyButton.enabled = available;
-    installButton.enabled = available && modelStatus != 1;
+    installButton.title=custom ? @"Replace GGUF…" : @"Install in Voxa";
+    installButton.enabled = available && (custom || modelStatus != 1);
+    removeButton.title=custom ? @"Forget GGUF…" : @"Remove Voxa Copy…";
     removeButton.enabled = available && (modelStatus == 1 || modelStatus == 4);
 }
 
@@ -301,12 +365,30 @@ void speech_memory(bool loaded) {
     refreshModel();
 }
 void model_state(int status) {
+    if (!status) ggufError=nil;
+    if (status==1 && pendingGGUF) {
+        [prefs() setObject:pendingGGUF forKey:@"customGGUF"];
+        [prefs() setInteger:CustomSpeech forKey:@"speechModel"];
+        pendingGGUF=nil;
+        refreshSpeechPicker();
+    } else if (status==3 && speech_index()==CustomSpeech) {
+        [prefs() removeObjectForKey:@"customGGUF"];
+        [prefs() setInteger:0 forKey:@"speechModel"];
+        refreshSpeechPicker();
+    }
     resident=status==1 || status==2;
     lastSpeechUse=NSProcessInfo.processInfo.systemUptime;
     modelStatus = status;
     if (status && status != 4) [prefs() setBool:status == 3 forKey:@"modelDisabled"];
     refreshModel();
     updateStatus();
+}
+
+void custom_error(const char *message) {
+    ggufError=[NSString stringWithUTF8String:message];
+    pendingGGUF=nil;
+    refreshSpeechPicker();
+    model_state(4);
 }
 
 static void refreshLogin(void) {
@@ -326,6 +408,10 @@ static void changeModel(NSButton *sender) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = [NSString stringWithFormat:@"Remove Voxa’s %@ model?",speechName()];
         alert.informativeText = @"Dictation will stop until you set up the model again. Hex’s files stay in place.";
+        if (speech_index()==CustomSpeech) {
+            alert.messageText=@"Forget this GGUF?";
+            alert.informativeText=@"The original file stays on disk. Choose a speech model to resume dictation.";
+        }
         [alert addButtonWithTitle:@"Cancel"];
         [alert addButtonWithTitle:@"Remove"];
         if ([alert runModal] != NSAlertSecondButtonReturn) return;

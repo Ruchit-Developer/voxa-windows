@@ -10,9 +10,38 @@ static void refreshLanguages(void) {
     }
     NSInteger i=[languagePicker indexOfItemWithRepresentedObject:[prefs() stringForKey:@"speechLanguage"] ?: @""];
     [languagePicker selectItemAtIndex:MAX(0,i)];
+    if (speech_index()==CustomSpeech) {
+        modelGuide.stringValue=@"External GGUF · Keep the file in place. Choose a compatible language.";
+        return;
+    }
     modelGuide.stringValue=speech_index() ? @"Transcribes after release. Non-English speech skips English cleanup." :
         @"English with live preview. Verify checks Voxa’s copy, then Hex’s.";
 }
+static void refreshSpeechPicker(void) {
+    [speechPicker removeAllItems];
+    [speechPicker addItemsWithTitles:@[@"Parakeet Unified EN  ·  731 MB",@"Whisper Base  ·  148 MB",@"Whisper Small  ·  488 MB"]];
+    if (customPath().length) {
+        [speechPicker addItemWithTitle:[@"Local · " stringByAppendingString:customPath().lastPathComponent]];
+        speechPicker.lastItem.toolTip=customPath();
+    }
+    [speechPicker addItemWithTitle:@"Import GGUF…"];
+    [speechPicker selectItemAtIndex:speech_index()==CustomSpeech ? 3 : speech_index()];
+    refreshLanguages();
+}
+static void chooseGGUF(void) {
+    NSOpenPanel *panel=NSOpenPanel.openPanel;
+    panel.message=@"Choose a trusted Parakeet or Whisper GGUF. Voxa reads the file in place.";
+    panel.canChooseDirectories=NO;
+    panel.allowsMultipleSelection=NO;
+    [panel beginSheetModalForWindow:dashboard completionHandler:^(NSModalResponse response) {
+        if (response!=NSModalResponseOK || !panel.URL.isFileURL) return;
+        if (sessionBusy || meetingBusy || importBusy || !modelStatus) return;
+        pendingGGUF=panel.URL.path;
+        model_state(0);
+        voxa_event(14);
+    }];
+}
+
 static void showTranscript(NSDictionary *entry) {
     NSAlert *alert=[NSAlert new];
     alert.messageText=[entry[@"file"] boolValue] ? @"Audio transcript" : @"Dictation details";
@@ -73,14 +102,21 @@ static void historyPolicy(NSPopUpButton *p,NSArray *titles,NSArray *values,NSStr
 @implementation VoxaController (Library)
 - (void)chooseSpeech:(NSPopUpButton *)p {
     NSInteger index=p.indexOfSelectedItem;
+    if (index==p.numberOfItems-1) {
+        [p selectItemAtIndex:speech_index()==CustomSpeech ? 3 : speech_index()];
+        chooseGGUF();
+        return;
+    }
+    if (index==3) index=CustomSpeech;
     if (index==speech_index()) return;
     NSAlert *alert=[NSAlert new];
     alert.messageText=[@"Switch to " stringByAppendingString:p.title];
     alert.informativeText=@"Voxa verifies the model and downloads it if missing. Other installed models stay on disk.";
+    if (index==CustomSpeech) alert.informativeText=@"Voxa will open the original local file.";
     [alert addButtonWithTitle:@"Switch"];
     [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal]!=NSAlertFirstButtonReturn || sessionBusy || importBusy) {
-        [p selectItemAtIndex:speech_index()];return;
+    if ([alert runModal]!=NSAlertFirstButtonReturn || sessionBusy || importBusy || meetingBusy) {
+        [p selectItemAtIndex:speech_index()==CustomSpeech ? 3 : speech_index()];return;
     }
     [prefs() setInteger:index forKey:@"speechModel"];
     refreshLanguages();
@@ -148,11 +184,9 @@ static void buildLibrary(NSView *v) {
     label(v,0,55,300,15,@"Speech model",Primary,YES);
     label(v,324,55,216,15,@"Language",Primary,YES);
     speechPicker=outputPicker(v,0,82,310,@selector(chooseSpeech:));
-    [speechPicker addItemsWithTitles:@[@"Parakeet Unified EN  ·  731 MB",@"Whisper Base  ·  148 MB",@"Whisper Small  ·  488 MB"]];
-    [speechPicker selectItemAtIndex:speech_index()];
     languagePicker=outputPicker(v,324,82,216,@selector(chooseLanguage:));
     modelGuide=label(v,0,122,540,13,@"",Secondary,NO);
-    refreshLanguages();
+    refreshSpeechPicker();
     modelLabel=label(v,0,151,540,14,@"",Accent,YES);
     verifyButton=action(v,NSMakeRect(0,185,153,34),@"Verify & Reload",@selector(model:),14,Accent,White);
     installButton=action(v,NSMakeRect(163,185,140,34),@"Install in Voxa",@selector(model:),15,Surface,Primary);
