@@ -198,7 +198,8 @@ pub struct Options {
     pub sound: bool,
     pub spoken: bool,
     pub developer: bool,
-    pub instructions: String,
+    pub workflow: String,
+    pub has_instructions: bool,
 }
 
 // Each job owns its temporary vocabulary. Nothing here accesses AX or stores
@@ -283,7 +284,8 @@ mod advanced_tests {
         let options = Options {
             spoken: true,
             sound: true,
-            instructions: String::new(),
+            workflow: String::new(),
+            has_instructions: false,
             developer: true,
             vocabulary: vec!["Stacey".into()],
             screen: vec![

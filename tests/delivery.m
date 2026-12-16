@@ -307,7 +307,7 @@ static void advancedTests(void) {
     char *snippet=prepare_text("my snippet","en",&stage);
     assert(stage==Expanded && !strcmp(snippet,"The first one."));
     secure=true; // Skip activity writes while exercising completion.
-    free(finish_text(snippet,1,true,"my snippet",0,0));
+    free(finish_text(snippet,1,true,"my snippet",0,0,false));
     secure=false;
     free(snippet);
     remember(); // Start a new recording and cancel before completion.
@@ -315,7 +315,7 @@ static void advancedTests(void) {
     remember(); // Replay still uses the completed snippet.
     assert(lastWasSnippet);
     secure=true;
-    free(finish_text("regular speech",1,false,"regular speech",0,0));
+    free(finish_text("regular speech",1,false,"regular speech",0,0,false));
     secure=false;
     assert(!lastWasSnippet);
     sessionMode=DeveloperMode;
@@ -511,6 +511,27 @@ static void preferencesTests(void) {
     NSDictionary *flow=@{@"base":@(ProfessionalMode),@"format":@"Update\n{text}",@"rules":@"blue => green"};
     assert([completeOutput(@"blue sky",ProfessionalMode,flow) isEqual:@"Update\nGreen sky."]);
     assert([completeOutput(@"blue sky",LiteralMode,flow) isEqual:@"blue sky"]);
+    assert([orderedSteps(flow) isEqual:defaultSteps()]);
+    NSDictionary *custom=@{@"base":@(CleanMode),@"steps":@[@"template",@"template",@"unknown",@"rules"],
+        @"disabledSteps":@[@"style"],@"format":@"blue {text}",@"rules":@"blue => green"};
+    assert(orderedSteps(custom).count==defaultSteps().count);
+    assert([completeOutput(@"sky",CleanMode,custom) isEqual:@"green sky"]);
+    [prefs() registerDefaults:@{@"workflows":@{@"steps":custom},@"appModes":@{@"editor":@"steps"}}];
+    captureChoice(@"editor");
+    assert([sessionFlow isEqual:custom]);
+    char *preparedStep=prepare_text("sky","en",&stage);
+    assert(preparedStep && stage==Tag);
+    NSString *snapshot=optionsJSON(sessionMode,sessionFlow,NO);
+    NSDictionary *opts=[NSJSONSerialization JSONObjectWithData:[snapshot dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    int report=0;
+    char *done=run_workflow(preparedStep,[opts[@"workflow"] UTF8String],false,&report);
+    assert(report==WorkflowDone && !strcmp(done,"green sky"));
+    free(done); free(preparedStep);
+    secure=true;
+    free(prepare_text("private text","en",&stage));
+    assert(stage==ApplyRules && !sessionFlow);
+    secure=false;
+    [prefs() registerDefaults:@{@"appModes":@{},@"workflows":@{}}];
     assert([webHost(@"https://Docs.Example.com:443/path?secret=x",YES) isEqual:@"docs.example.com"]);
     assert([webHost(@"docs.example.com:443/?next=https://other.example/",YES) isEqual:@"docs.example.com"]);
     assert(!webHost(@"docs.example.com/?next=https://other.example/",NO));

@@ -121,7 +121,7 @@ const char *deliverSnippet(bool replay) {
             if (!expanded || stage != Expanded) abort();
             // Complete the real dictation without recording activity in preferences.
             secure = true;
-            char *completed = finish_text(expanded, 1, stage == Expanded, "send file", 0, 0);
+            char *completed = finish_text(expanded, 1, stage == Expanded, "send file", 0, 0,false);
             secure = false;
             lastExpansion = @(completed);
             free(completed);

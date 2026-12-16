@@ -4,10 +4,15 @@
 void voxa_event(int code) { (void)code; }
 void voxa_audio(void *sink,const int16_t *pcm,size_t count) { (void)sink;(void)pcm;(void)count; }
 
-bool preview_output(const char *input,const char *json,bool apple) {
+bool preview_output(const char *input,const char *json,int stage) {
     assert(!strcmp(input,"blue sky"));
     assert(strstr(json,"Be concise"));
-    output_preview_ready("Blue sky.",true,false);
+    NSDictionary *options=[NSJSONSerialization JSONObjectWithData:[@(json) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    int report=0;
+    char *out=run_workflow("Blue sky.",[options[@"workflow"] UTF8String],stage==WorkflowOnly,&report);
+    assert(out && (report & WorkflowDone));
+    output_preview_ready(out,true,report);
+    free(out);
     return true;
 }
 
@@ -144,6 +149,27 @@ int main(void) {
             [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
         assert(runButton.enabled && [sampleResult.string isEqual:@"Update\nGreen sky."]);
         assert([prefs() integerForKey:@"count"]==count && ![prefs() arrayForKey:@"history"]);
+        // Editing the steps must survive saving and selecting the workflow again.
+        stepPanel=[[VoxaPage alloc] initWithFrame:NSMakeRect(0,0,360,editingSteps.count*40)];
+        drawSteps();
+        NSButton *style=stepPanel.subviews[3*3];
+        style.state=NSControlStateValueOff;
+        [controller toggleStep:style];
+        [controller moveStep:stepPanel.subviews[4*3+1]];
+        [controller moveStep:stepPanel.subviews[3*3+1]];
+        stepPanel=nil;
+        layout.string=@"blue {text}";
+        [controller saveFlow:nil];
+        reloadOutput();
+        [workflow selectItemAtIndex:[workflow indexOfItemWithRepresentedObject:key]];
+        showFlow();
+        assert([editingSteps[2] isEqual:@"template"] && [disabledSteps containsObject:@"style"]);
+        [testMode selectItemAtIndex:[testMode indexOfItemWithRepresentedObject:key]];
+        [controller tryOutput:nil];
+        timeout=[NSDate dateWithTimeIntervalSinceNow:3];
+        while (!runButton.enabled && timeout.timeIntervalSinceNow>0)
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+        assert(runButton.enabled && [sampleResult.string isEqual:@"green green sky."]);
         [testMode selectItemAtIndex:LiteralMode];
         [controller tryOutput:nil];
         assert([sampleResult.string isEqual:@"um blue sky"]);
