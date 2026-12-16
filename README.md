@@ -150,6 +150,26 @@ Open **Output → Workflows → Steps** to change the order with the arrows or u
 
 Adding instructions explicitly enables rewriting for that workflow, independently of the Clean punctuation switch. By default this runs after Hex and before dictionary replacements, style and template. Instructions are limited to 600 UTF-16 units and text to 1,000. If the model is unavailable, times out after six seconds, encounters protected technical characters or changes numeric tokens, Voxa keeps the pre-rewrite text and continues the remaining steps. AI can still change meaning. Review important text. Workflow settings are stored locally even when history is off.
 
+### TypeScript transforms
+
+In **Output → Workflows → TypeScript**, enter a synchronous function named `transform`. It receives the current step’s text as one string and must return a nonblank string. Use erasable TypeScript annotations. Imports, exports, package dependencies, promises, JSX and TypeScript syntax requiring code generation are unsupported. Voxa strips types without type checking.
+
+```ts
+function transform(text: string): string {
+  return text.replaceAll("Voxa", "VOXA")
+}
+```
+
+Enable the script for this workflow, choose **Apply**, then **Save**. Try it with **Test output** before assigning the workflow to an app or website. The step defaults to last. Use **Steps** to move it or temporarily skip it. Scripts are stored locally with the workflow even when transcript history is off. Existing workflows run no scripts unless you enable one.
+
+Use only trusted code. Each run starts a fresh Node.js 26+ process from `/opt/homebrew/bin/node` or `/usr/local/bin/node`, with an empty environment and no file, network, native add-on or subprocess grants. Voxa sends the source and text over a pipe. The script receives no editor, clipboard or history API. These limits do not make untrusted code safe. No model or package is downloaded.
+
+The source limit is 8 KiB and input and output are each limited to 64 KiB of UTF-8. Script execution has a 150 ms limit, the process has a 1.5 second deadline and V8 old space is limited to 48 MiB. If the runtime is unavailable, the script times out, throws or returns invalid output, the next step receives the unchanged input. Test output reports the fallback.
+
+Run `cargo test --locked typescript_ -- --ignored` with Node 26+ installed to exercise the runtime and ordered workflow together.
+
+### Website rules
+
 **Websites** matches an exact hostname such as `docs.example.com`. Website rules take priority over app rules, followed by the default. Saving the first rule enables Accessibility address checks for supported browsers including Safari, Chrome, Firefox, Edge, Brave and Arc. Voxa uses the window document or a parent web area's URL. Only the hostname is kept. If the browser does not expose an address, or Copy only is enabled, the app or default choice applies. Removing all rules disables address checks.
 
 **Test output** runs a typed sample through the selected saved settings, including snippets and the dictionary. It skips editor context, voice commands and delivery. Samples stay out of history, statistics and replay.

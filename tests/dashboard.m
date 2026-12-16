@@ -116,6 +116,7 @@ int main(void) {
         outputNav.selectedSegment=1;
         [controller outputTab:outputNav];
         snapshot(@"workflows.png");
+        assert(!scriptAllowed && [disabledSteps containsObject:@"typescript"]);
         flowName.stringValue=@"Test workflow";
         instructions.string=@"Be concise";
         localRules.string=@"blue => green";
@@ -170,6 +171,17 @@ int main(void) {
         while (!runButton.enabled && timeout.timeIntervalSinceNow>0)
             [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
         assert(runButton.enabled && [sampleResult.string isEqual:@"green green sky."]);
+        scriptDraft=@"function transform(text: string) { return text.trim() }";
+        scriptAllowed=YES;
+        [disabledSteps removeObject:@"typescript"];
+        [controller saveFlow:nil];
+        assert(stepEnabled(flowFor(prefs(),key),@"typescript") && [scriptDraft containsString:@"trim"]);
+        // This native-only test binary intentionally has no Node bridge.
+        [controller tryOutput:nil];
+        timeout=[NSDate dateWithTimeIntervalSinceNow:3];
+        while (!runButton.enabled && timeout.timeIntervalSinceNow>0)
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+        assert([sampleResult.string isEqual:@"green green sky."] && [testNote.stringValue containsString:@"unavailable"]);
         [testMode selectItemAtIndex:LiteralMode];
         [controller tryOutput:nil];
         assert([sampleResult.string isEqual:@"um blue sky"]);

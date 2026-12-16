@@ -10,16 +10,23 @@ static NSDictionary *previewFlow;
 static NSMutableArray *editingSteps;
 static NSMutableSet *disabledSteps;
 static NSView *stepPanel;
+static NSString *scriptDraft;
+static BOOL scriptAllowed;
+static NSButton *scriptButton;
 
 static void drawSteps(void) {
     NSDictionary *titles=@{@"apple":@"Apple Intelligence instructions",@"dictionary":@"Dictionary",
-        @"rules":@"Workflow replacements",@"style":@"Base style",@"template":@"Template"};
+        @"rules":@"Workflow replacements",@"style":@"Base style",@"template":@"Template",@"typescript":@"TypeScript"};
     for (NSView *child in stepPanel.subviews.copy) [child removeFromSuperview];
     for (NSInteger i=0;i<(NSInteger)editingSteps.count;i++) {
         NSString *key=editingSteps[i];
         CGFloat y=i*40;
         NSButton *toggle=[NSButton checkboxWithTitle:titles[key] target:controller action:@selector(toggleStep:)];
         toggle.identifier=key;
+        if ([key isEqual:@"typescript"] && !scriptAllowed) {
+            toggle.enabled=NO;
+            toggle.toolTip=@"Open TypeScript in the workflow editor to enable a trusted script.";
+        }
         toggle.state=[disabledSteps containsObject:key] ? NSControlStateValueOff : NSControlStateValueOn;
         toggle.frame=NSMakeRect(0,y+6,262,22);
         [stepPanel addSubview:toggle];
@@ -94,6 +101,9 @@ static void describeMode(void) {
 }
 static void showFlow(void) {
     NSDictionary *flow=flowFor(prefs(),workflow.selectedItem.representedObject);
+    scriptDraft=flow[@"script"] ?: @"";
+    scriptAllowed=[flow[@"scriptEnabled"] boolValue];
+    scriptButton.title=scriptAllowed ? @"TypeScript ✓" : @"TypeScript…";
     editingSteps=orderedSteps(flow).mutableCopy;
     disabledSteps=[NSMutableSet set];
     for (NSString *key in editingSteps) if (!stepEnabled(flow,key)) [disabledSteps addObject:key];
@@ -143,7 +153,11 @@ void output_preview_ready(const char *text,bool success,int report) {
         NSString *s=[NSString stringWithUTF8String:text];
         dispatch_async(dispatch_get_main_queue(),^{
             sampleResult.string=(report & WorkflowDone) ? s : completeOutput(s,previewMode,previewFlow);
-            testNote.stringValue=(report & RewriteApplied) ? @"Apple Intelligence applied." :
+            testNote.stringValue=(report & ScriptTimeout) ? @"Script timed out. Kept input." :
+                (report & ScriptUnavailable) ? @"Node 26+ unavailable. Kept input." :
+                (report & ScriptFailed) ? @"Invalid script or result. Kept input." :
+                (report & ScriptApplied) ? ((report & RewriteSkipped) ? @"Script applied. AI skipped." : @"TypeScript applied.") :
+                (report & RewriteApplied) ? @"Apple Intelligence applied." :
                 (report & RewriteSkipped) ? @"AI skipped. Showing local rules." :
                 success ? @"Hex cleanup applied." : @"Using local rules.";
             runButton.enabled=YES;
@@ -185,6 +199,40 @@ void output_preview_ready(const char *text,bool success,int report) {
     runButton.enabled=NO;
     testMode.enabled=NO;
     sampleInput.editable=NO;
+}
+- (void)editScript:(id)sender {
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=@"TypeScript transform";
+    alert.informativeText=@"Only enable code you trust. It receives this step’s text during dictation and Test output. Voxa grants no file, network or process access. Requires local Node 26+.";
+    NSView *panel=[[VoxaPage alloc] initWithFrame:NSMakeRect(0,0,540,254)];
+    NSButton *allow=[NSButton checkboxWithTitle:@"Enable this script for this workflow" target:nil action:NULL];
+    allow.state=scriptAllowed ? NSControlStateValueOn : NSControlStateValueOff;
+    allow.frame=NSMakeRect(0,0,520,24);
+    [panel addSubview:allow];
+    NSTextView *editor=outputEditor(panel,34,166);
+    editor.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    editor.string=scriptDraft.length ? scriptDraft : @"function transform(text: string): string {\n  return text.trim();\n}";
+    NSTextField *hint=label(panel,0,212,540,13,@"Return text within 150 ms. On failure the next step gets the original input.",Secondary,NO);
+    alert.accessoryView=panel;
+    [alert addButtonWithTitle:@"Apply"];
+    [alert addButtonWithTitle:@"Cancel"];
+    while ([alert runModal]==NSAlertFirstButtonReturn) {
+        BOOL enabled=allow.state==NSControlStateValueOn;
+        NSString *source=editor.string;
+        if ([source lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>8192 ||
+            (enabled && ![source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)) {
+            hint.stringValue=@"Enter a script of up to 8 KiB before enabling it.";
+            hint.textColor=ink(Destructive);
+            continue;
+        }
+        scriptDraft=source.copy;
+        if (enabled && !scriptAllowed) [disabledSteps removeObject:@"typescript"];
+        if (!enabled) [disabledSteps addObject:@"typescript"];
+        scriptAllowed=enabled;
+        scriptButton.title=enabled ? @"TypeScript ✓" : @"TypeScript…";
+        flowNote.stringValue=@"Save this workflow, then try it in Test output.";
+        break;
+    }
 }
 - (void)toggleStep:(NSButton *)button {
     if (button.state==NSControlStateValueOn) [disabledSteps removeObject:button.identifier];
@@ -229,7 +277,7 @@ void output_preview_ready(const char *text,bool success,int report) {
     if (instructions.string.length>600 || localRules.string.length>4000 || layout.string.length>1000) {
         flowNote.stringValue=@"Limit AI to 600, rules to 4,000 and layout to 1,000.";return;
     }
-    flows[key]=@{@"steps":editingSteps.copy,@"disabledSteps":disabledSteps.allObjects,@"name":name,@"base":basePicker.selectedItem.representedObject,@"rules":localRules.string,
+    flows[key]=@{@"script":scriptDraft ?: @"",@"scriptEnabled":@(scriptAllowed),@"steps":editingSteps.copy,@"disabledSteps":disabledSteps.allObjects,@"name":name,@"base":basePicker.selectedItem.representedObject,@"rules":localRules.string,
         @"instructions":[instructions.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet],@"format":layout.string};
     [prefs() setObject:flows forKey:@"workflows"];
     reloadOutput();
@@ -313,7 +361,8 @@ static void buildOutput(NSView *page) {
         [basePicker addItemWithTitle:modeNames()[mode]];
         basePicker.lastItem.representedObject=@(mode);
     }
-    label(v,0,91,540,14,@"Apple Intelligence instructions  ·  optional",Primary,YES);
+    label(v,0,91,390,14,@"Apple Intelligence instructions  ·  optional",Primary,YES);
+    scriptButton=action(v,NSMakeRect(406,82,134,29),@"TypeScript…",@selector(editScript:),0,Surface,Primary);
     instructions=outputEditor(v,116,56);
     label(v,0,177,540,12,cleanup_available() ? @"On-device rewrite for short prose. Check the result before using it." :
         @"Unavailable on this Mac. Other workflow steps still run.",Secondary,NO);
