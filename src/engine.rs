@@ -7,6 +7,9 @@ use std::{
 };
 use transcribe_cpp::{Model, RunOptions, Session, StreamOptions};
 
+// UI selection only. Never use it as an index into the download catalog.
+pub const CUSTOM: usize = 4;
+
 struct Spec {
     name: &'static str,
     bytes: u64,
@@ -236,18 +239,25 @@ fn level_audio(pcm: &mut [f32], gain: &mut f32) {
     }
 }
 
-pub fn transcribe(
+fn transcribe(
     session: &mut Session,
+    options: &RunOptions,
     frames: impl IntoIterator<Item = super::Frame>,
     mut partial: impl FnMut(String),
 ) -> Result<String> {
+    // Parakeet advertises vocabulary support only for offline runs.
+    // Stream previews as usual and retain at most one segment for rescoring.
     let mut stream = session.stream(&RunOptions::default(), &StreamOptions::default())?;
+    let mut audio = Vec::new();
     let mut gain = 1.;
     let mut leveled = [0.; 1920];
     let (samples, peak) = batches(frames, |pcm| {
         let block = &mut leveled[..pcm.len()];
         block.copy_from_slice(pcm);
         level_audio(block, &mut gain);
+        if !options.vocabulary.is_empty() {
+            audio.extend_from_slice(block);
+        }
         let update = stream.feed(block)?;
         if update.committed_changed || update.tentative_changed || update.result_changed {
             partial(stream.text().full);
@@ -259,6 +269,14 @@ pub fn transcribe(
     stream.feed(&[0.; 3200])?;
     stream.finalize()?;
     let text = stream.text().full.trim().to_owned();
+    drop(stream);
+    if !audio.is_empty()
+        && !text.is_empty()
+        && let Ok(result) = session.run(&audio, options)
+        && !result.text.trim().is_empty()
+    {
+        return Ok(result.text.trim().to_owned());
+    }
     if text.is_empty() && peak < 0.003 {
         anyhow::bail!("Mic very quiet · Raise input");
     }
@@ -278,9 +296,35 @@ pub fn recognize(
     frames: impl IntoIterator<Item = super::Frame>,
     partial: impl FnMut(String),
 ) -> Result<Speech> {
-    if index == 0 {
+    decode(session, index, language, &[], frames, partial)
+}
+
+fn decode(
+    session: &mut Session,
+    index: usize,
+    language: &str,
+    terms: &[String],
+    frames: impl IntoIterator<Item = super::Frame>,
+    partial: impl FnMut(String),
+) -> Result<Speech> {
+    let mut options = RunOptions::default();
+    if !terms.is_empty()
+        && session
+            .model()
+            .supports(transcribe_cpp::Feature::Vocabulary)
+    {
+        options.vocabulary = terms.to_vec();
+    }
+    let caps = (index == CUSTOM)
+        .then(|| session.model().capabilities())
+        .transpose()?;
+    let streaming = index == 0
+        || caps.as_ref().is_some_and(|c| {
+            c.supports_streaming && c.languages == ["en"] && session.model().arch() == "parakeet"
+        });
+    if streaming {
         return Ok(Speech {
-            text: transcribe(session, frames, partial)?,
+            text: transcribe(session, &options, frames, partial)?,
             language: "en".into(),
         });
     }
@@ -295,22 +339,25 @@ pub fn recognize(
     })?;
     check_capture(n, peak)?;
     ensure!(peak > 0.0005, "Mic very quiet · Raise input");
-    let result = session.run(
-        &samples,
-        &RunOptions {
-            language: (!language.is_empty()).then(|| language.to_owned()),
-            ..Default::default()
-        },
-    )?;
+    let fixed = caps
+        .filter(|c| c.languages.len() == 1)
+        .and_then(|c| c.languages.into_iter().next());
+    options.language = (!language.is_empty() && fixed.is_none()).then(|| language.to_owned());
+    let result = session.run(&samples, &options).or_else(|e| {
+        if options.vocabulary.is_empty() {
+            return Err(e);
+        }
+        options.vocabulary.clear();
+        session.run(&samples, &options)
+    })?;
     let text = result.text.trim().to_owned();
     ensure!(!text.is_empty(), "No speech detected");
     Ok(Speech {
         text,
-        language: if language.is_empty() {
-            result.language.unwrap_or_default()
-        } else {
-            language.into()
-        },
+        language: fixed
+            .or(options.language)
+            .or(result.language)
+            .unwrap_or_default(),
     })
 }
 
@@ -330,7 +377,7 @@ pub fn smoke(path: &str) -> Result<()> {
     });
     println!(
         "{}",
-        transcribe(&mut session, chunks, |s| {
+        transcribe(&mut session, &RunOptions::default(), chunks, |s| {
             if std::env::var_os("VOXA_SMOKE_PREVIEW").is_some() {
                 eprintln!("Preview: {s}");
             }
@@ -382,4 +429,177 @@ fn quiet_gain_is_bounded() {
     let mut noise = [0.0001];
     level_audio(&mut noise, &mut gain);
     assert_eq!(noise, [0.0001]);
+}
+
+// Keep Parakeet streaming while limiting each decoder's audio context. Each
+// frame belongs to exactly one chunk, including the frame closing a pause.
+fn chunks(
+    frames: impl IntoIterator<Item = super::Frame>,
+    mut decode_chunk: impl FnMut(&mut dyn Iterator<Item = super::Frame>) -> Result<Speech>,
+) -> Result<Speech> {
+    let mut input = frames.into_iter().peekable();
+    let mut result = Speech {
+        text: String::new(),
+        language: String::new(),
+    };
+    let mut empty_reason = None;
+    while input.peek().is_some() {
+        let mut samples = 0;
+        let mut quiet = 0;
+        let mut segment = std::iter::from_fn(|| {
+            if samples >= 28 * 16000 || (samples >= 20 * 16000 && quiet >= 4800) {
+                return None;
+            }
+            let frame = input.next()?;
+            samples += frame.len;
+            let energy = frame.data[..frame.len]
+                .iter()
+                .map(|s| s.unsigned_abs() as usize)
+                .sum::<usize>();
+            quiet = if energy <= frame.len * 80 {
+                quiet + frame.len
+            } else {
+                0
+            };
+            Some(frame)
+        });
+        match decode_chunk(&mut segment) {
+            Ok(speech) => {
+                if result.text.is_empty() {
+                    result.language = speech.language.clone();
+                } else {
+                    if result.language != speech.language {
+                        result.language = "mixed".into();
+                    }
+                    if !matches!(result.language.as_str(), "ja" | "zh" | "th") {
+                        result.text.push(' ');
+                    }
+                }
+                result.text.push_str(speech.text.trim());
+            }
+            Err(e)
+                if matches!(
+                    e.to_string().as_str(),
+                    "No speech detected"
+                        | "Mic silent · Check input"
+                        | "Mic very quiet · Raise input"
+                        | "Hold Fn a little longer"
+                ) =>
+            {
+                if empty_reason.is_none() {
+                    empty_reason = Some(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if result.text.is_empty() {
+        return Err(empty_reason.unwrap_or_else(|| anyhow::anyhow!("No mic audio · Check input")));
+    }
+    Ok(result)
+}
+
+pub fn dictate(
+    session: &mut Session,
+    index: usize,
+    language: &str,
+    terms: &[String],
+    frames: impl IntoIterator<Item = super::Frame>,
+    mut partial: impl FnMut(String),
+) -> Result<Speech> {
+    chunks(frames, |part| {
+        decode(session, index, language, terms, part, &mut partial)
+    })
+}
+
+#[test]
+fn ten_minutes_preserve_every_frame_across_pauses_and_continuous_speech() {
+    for pauses in [true, false] {
+        let mut next = 0;
+        let frames = (0..15000).map(|n| {
+            let mut data = [if pauses && n % 600 >= 565 { 0 } else { 2000 }; 640];
+            data[0] = n;
+            super::Frame { data, len: 640 }
+        });
+        let mut words = Vec::new();
+        let result = chunks(frames, |part| {
+            let start = next;
+            for f in part {
+                assert_eq!(f.data[0], next);
+                next += 1;
+            }
+            assert!(next - start <= 700);
+            if start == 0 {
+                assert_eq!(next, if pauses { 573 } else { 700 });
+            }
+            words.push(format!("word{start}"));
+            Ok(Speech {
+                text: words.last().unwrap().clone(),
+                language: "en".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(next, 15000);
+        assert_eq!(result.text, words.join(" "));
+    }
+}
+
+#[test]
+#[ignore = "requires local speech models and synthetic PCM from tests/dictation.sh"]
+fn local_dictation_fixture() {
+    let data = fs::read("target/dictation.pcm").unwrap();
+    let audio: Vec<i16> = data
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .collect();
+    let terms = vec!["Siobhan".to_owned(), "Kubernetes".to_owned()];
+    for index in [CUSTOM, 1, 0] {
+        let mut session = match index {
+            CUSTOM => crate::custom_model::load(&available(0).unwrap()),
+            0 => reload(0),
+            _ => fixture(index),
+        }
+        .unwrap();
+
+        assert!(
+            session
+                .model()
+                .supports(transcribe_cpp::Feature::Vocabulary)
+        );
+        let named = fs::read("target/name.pcm").unwrap();
+        let frames = named.chunks(1280).map(|bytes| {
+            let mut data = [0; 640];
+            for (slot, pair) in data.iter_mut().zip(bytes.chunks_exact(2)) {
+                *slot = i16::from_le_bytes([pair[0], pair[1]]);
+            }
+            super::Frame {
+                data,
+                len: bytes.len() / 2,
+            }
+        });
+        let name = dictate(&mut session, index, "en", &terms, frames, |_| {}).unwrap();
+        eprintln!("saved name {index}: {}", name.text);
+        assert!(name.text.contains("Siobhan") && name.text.to_lowercase().contains("lunch"));
+        let count = if index == 0 { 30 } else { 1 };
+        let frames = (0..if index == 0 {
+            count * 500
+        } else {
+            audio.len().div_ceil(640)
+        })
+            .map(|i| {
+                let mut data = [0; 640];
+                let offset = (i % 500) * 640;
+                if offset < audio.len() {
+                    let n = 640.min(audio.len() - offset);
+                    data[..n].copy_from_slice(&audio[offset..offset + n]);
+                }
+                super::Frame { data, len: 640 }
+            });
+        let output = dictate(&mut session, index, "en", &terms, frames, |_| {}).unwrap();
+
+        let text = output.text.to_lowercase();
+        assert_eq!(text.matches("fox").count(), count);
+        assert_eq!(text.matches("lazy dog").count(), count);
+        assert!(!text.contains("siobhan") && !text.contains("kubernetes"));
+    }
 }

@@ -1,4 +1,5 @@
 use gpui::prelude::FluentBuilder;
+mod custom_model;
 mod engine;
 mod import;
 mod indicator;
@@ -22,7 +23,10 @@ unsafe extern "C" {
     fn meeting_file() -> *mut c_char;
     fn label_speakers() -> bool;
     fn meeting_update(code: i32, text: *const c_char);
+    fn custom_path() -> *mut c_char;
+    fn custom_error(message: *const c_char);
     fn speech_index() -> i32;
+    fn speech_vocabulary() -> *mut c_char;
     fn speech_language() -> *mut c_char;
     fn speech_memory(loaded: bool);
     fn import_path() -> *mut c_char;
@@ -72,6 +76,7 @@ enum Event {
     Key(i32),
     Status(&'static str),
     Ready(bool),
+    CustomError(String),
     Removed,
     Failed,
     Preview(String),
@@ -168,7 +173,7 @@ enum Job {
     Unload,
     Import(CString, String, tagger::Options),
     Meet(Option<CString>, String, bool),
-    Record(Receiver<Frame>, String),
+    Record(Receiver<Frame>, String, Vec<String>),
     Polish {
         text: CString,
         apple: bool,
@@ -226,9 +231,14 @@ fn worker(rx: Receiver<Job>) {
     let mut tagger = None;
     let mut model = None;
     let mut selected = 0;
+    let mut custom = None::<std::path::PathBuf>;
     for job in rx {
         if model.is_none() && matches!(job, Job::Record(..) | Job::Import(..) | Job::Meet(..)) {
-            match engine::reload(selected) {
+            let reloaded = match custom.as_deref() {
+                Some(path) => custom_model::load(path),
+                None => engine::reload(selected),
+            };
+            match reloaded {
                 Ok(session) => {
                     model = Some(session);
                     send(Event::Resident(true));
@@ -240,7 +250,22 @@ fn worker(rx: Receiver<Job>) {
             Job::Load { install, index } => {
                 selected = index;
                 drop(model.take());
-                match engine::load(index, install, |s| send(Event::Status(s))) {
+                custom = if index == engine::CUSTOM {
+                    take_string(unsafe { custom_path() })
+                        .map(|s| std::path::PathBuf::from(s.to_string_lossy().as_ref()))
+                } else {
+                    None
+                };
+                let loaded = if index == engine::CUSTOM {
+                    custom
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Choose a GGUF file"))
+                        .and_then(custom_model::load)
+                        .map(|session| (session, true))
+                } else {
+                    engine::load(index, install, |s| send(Event::Status(s)))
+                };
+                match loaded {
                     Ok((session, local)) => {
                         model = Some(session);
                         tagger = bundled_tagger()
@@ -251,12 +276,21 @@ fn worker(rx: Receiver<Job>) {
                     }
                     Err(err) => {
                         eprintln!("{err:#}");
-                        send(Event::Failed);
+                        if index == engine::CUSTOM {
+                            send(Event::CustomError(err.to_string()));
+                        } else {
+                            send(Event::Failed);
+                        }
                     }
                 }
             }
             Job::Remove(index) => {
                 drop(model.take());
+                if index == engine::CUSTOM {
+                    custom = None;
+                    send(Event::Removed);
+                    continue;
+                }
                 match engine::remove(index) {
                     Ok(()) => send(Event::Removed),
                     Err(err) => {
@@ -350,12 +384,12 @@ fn worker(rx: Receiver<Job>) {
                     });
                 send(Event::Imported(result, start.elapsed().as_secs_f64()));
             }
-            Job::Record(frames, lang) => {
+            Job::Record(frames, lang, terms) => {
                 let result = model
                     .as_mut()
                     .ok_or_else(|| "Missing model".to_string())
                     .and_then(|session| {
-                        engine::recognize(session, selected, &lang, frames, |s| {
+                        engine::dictate(session, selected, &lang, &terms, frames, |s| {
                             send(Event::Preview(s))
                         })
                         .map_err(|e| e.to_string())
@@ -677,6 +711,11 @@ impl Hud {
                 self.phase = Phase::Failed;
                 self.status("Model removed · open Models", true)
             }
+            CustomError(message) => {
+                unsafe { custom_error(CString::new(message).unwrap_or_default().as_ptr()) };
+                self.phase = Phase::Failed;
+                self.status("Check GGUF in Models", true);
+            }
             Event::Failed => {
                 unsafe { model_state(4) };
                 self.phase = Phase::Failed;
@@ -837,7 +876,17 @@ impl Hud {
                     self.status("Microphone unavailable", true);
                     return;
                 }
-                if self.jobs.try_send(Job::Record(rx, language())).is_err() {
+                let terms = take_string(unsafe { speech_vocabulary() })
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                if self
+                    .jobs
+                    .try_send(Job::Record(rx, language(), terms))
+                    .is_err()
+                {
                     unsafe { stop_audio() };
                     self.status("Restart Voxa", true);
                     return;
@@ -946,16 +995,14 @@ impl Hud {
                 if let Some(sink) = &self.sink {
                     if sink.failed.load(Ordering::Acquire) {
                         self.stop(true)
-                    } else if self.since.elapsed().as_secs() >= 180
-                        || self.release.is_some_and(|(when, at)| {
-                            let samples = sink.samples.load(Ordering::Relaxed);
-                            tail_complete(
-                                when.elapsed(),
-                                samples.saturating_sub(at),
-                                samples.saturating_sub(sink.last_voice.load(Ordering::Relaxed)),
-                            )
-                        })
-                    {
+                    } else if self.release.is_some_and(|(when, at)| {
+                        let samples = sink.samples.load(Ordering::Relaxed);
+                        tail_complete(
+                            when.elapsed(),
+                            samples.saturating_sub(at),
+                            samples.saturating_sub(sink.last_voice.load(Ordering::Relaxed)),
+                        )
+                    }) {
                         self.stop(false)
                     } else {
                         self.levels.rotate_left(1);
