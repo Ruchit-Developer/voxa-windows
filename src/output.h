@@ -69,7 +69,7 @@ static void captureChoice(NSString *bundle) {
         sessionHost=browserHost();
     id choice=outputChoice(prefs(),bundle,sessionHost);
     sessionMode=baseMode(prefs(),choice);
-    sessionFlow=flowFor(prefs(),choice);
+    sessionFlow=protectedInput() ? nil : flowFor(prefs(),choice);
 }
 
 static NSString *professionalText(NSString *line) {
@@ -138,13 +138,71 @@ static NSString *styledText(NSString *text,NSInteger mode) {
 static BOOL validTemplate(NSString *format) {
     return [format isKindOfClass:NSString.class] && [format componentsSeparatedByString:@"{text}"].count==2;
 }
-static NSString *completeOutput(NSString *text,NSInteger mode,NSDictionary *flow) {
-    NSInteger line;
-    NSString *out=rewrite(text,combinedRules(prefs(),mode),nil);
-    if (mode==LiteralMode) return out;
-    out=rewrite(out,parseRules(flow[@"rules"],NO,&line),nil);
-    out=styledText(out,mode);
-    NSString *format=flow[@"format"];
-    if (validTemplate(format)) out=[format stringByReplacingOccurrencesOfString:@"{text}" withString:out];
+// A missing order is the pre-editor pipeline. Keep unknown IDs inert and
+// append newly available steps once, without rewriting stored workflows.
+static NSArray *defaultSteps(void) {
+    return @[@"apple",@"dictionary",@"rules",@"style",@"template"];
+}
+static NSArray *orderedSteps(NSDictionary *flow) {
+    NSArray *known=defaultSteps();
+    NSMutableOrderedSet *order=[NSMutableOrderedSet orderedSet];
+    if ([flow[@"steps"] isKindOfClass:NSArray.class])
+        for (id key in flow[@"steps"]) if ([known containsObject:key]) [order addObject:key];
+    [order addObjectsFromArray:known];
+    return order.array;
+}
+static BOOL stepEnabled(NSDictionary *flow,NSString *key) {
+    id disabled=flow[@"disabledSteps"];
+    return ![disabled isKindOfClass:NSArray.class] || ![disabled containsObject:key];
+}
+
+enum { WorkflowDone=1, RewriteApplied=2, RewriteSkipped=4 };
+#ifdef VOXA_MODEL
+extern char *instruct_text(const char *,const char *);
+#endif
+
+// Only the background job supplies a report. Synchronous fallback paths
+// can apply local rules but never invoke an external or generative step.
+static NSString *applySteps(NSString *text,NSInteger mode,NSDictionary *flow,BOOL technical,int *report) {
+    if (mode==LiteralMode) return rewrite(text,combinedRules(prefs(),mode),nil);
+    NSString *out=text;
+    for (NSString *step in orderedSteps(flow)) {
+        if (!stepEnabled(flow,step)) continue;
+        if ([step isEqual:@"apple"] && !technical && report && [flow[@"instructions"] length]) {
+            char *result=NULL;
+#ifdef VOXA_MODEL
+            result=instruct_text(out.UTF8String,[flow[@"instructions"] UTF8String]);
+#endif
+            *report|=result ? RewriteApplied : RewriteSkipped;
+            if (result) {out=[NSString stringWithUTF8String:result] ?: out; free(result);}
+        } else if ([step isEqual:@"dictionary"]) {
+            out=rewrite(out,combinedRules(prefs(),mode),nil);
+        } else if ([step isEqual:@"rules"]) {
+            NSInteger line;
+            out=rewrite(out,parseRules(flow[@"rules"],NO,&line),nil);
+        } else if ([step isEqual:@"style"]) {
+            out=styledText(out,mode);
+        } else if ([step isEqual:@"template"] && validTemplate(flow[@"format"])) {
+            out=[flow[@"format"] stringByReplacingOccurrencesOfString:@"{text}" withString:out];
+        }
+    }
     return out;
+}
+static NSString *completeOutput(NSString *text,NSInteger mode,NSDictionary *flow) {
+    return applySteps(text,mode,flow,YES,NULL);
+}
+
+// Work on a snapshot. The worker must never read the live editors or the
+// current destination while a second preview or dictation is being prepared.
+char *run_workflow(const char *input,const char *json,bool technical,int *report) {
+    @autoreleasepool {
+        NSData *data=[NSData dataWithBytes:json length:strlen(json)];
+        NSDictionary *flow=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![flow isKindOfClass:NSDictionary.class]) return NULL;
+        NSInteger mode=[flow[@"base"] integerValue];
+        NSString *out=applySteps(@(input),mode,flow,technical,report);
+        if (!out.length) return NULL;
+        *report|=WorkflowDone;
+        return strdup(out.UTF8String);
+    }
 }

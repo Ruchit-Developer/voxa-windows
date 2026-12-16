@@ -44,8 +44,13 @@ unsafe extern "C" {
     fn prepare_text(text: *const c_char, language: *const c_char, stage: *mut i32) -> *mut c_char;
     fn cleanup_options() -> *mut c_char;
     fn cleanup_state(ready: bool);
-    fn output_preview_ready(text: *const c_char, success: bool, refined: bool);
-    fn instruct_text(text: *const c_char, instructions: *const c_char) -> *mut c_char;
+    fn output_preview_ready(text: *const c_char, success: bool, report: i32);
+    fn run_workflow(
+        text: *const c_char,
+        json: *const c_char,
+        technical: bool,
+        report: *mut i32,
+    ) -> *mut c_char;
     fn polish_text(text: *const c_char) -> *mut c_char;
     fn end_edit();
     fn finish_text(
@@ -55,6 +60,7 @@ unsafe extern "C" {
         raw: *const c_char,
         decode: f64,
         cleanup: f64,
+        completed: bool,
     ) -> *mut c_char;
     fn free(text: *mut c_char);
     fn open_home();
@@ -86,7 +92,7 @@ enum Event {
     Notes(Result<meeting::Report, String>),
     Imported(Result<import::Output, String>, f64),
     Resident(bool),
-    Polished(CString, bool),
+    Polished(CString, bool, bool),
     Tick(u64),
     Deliver(u64),
 }
@@ -164,6 +170,12 @@ unsafe extern "C" fn voxa_audio(ptr: *const Sink, pcm: *const i16, len: usize) {
     }
 }
 
+// Shared with the output stages in preferences.h and the report in output.h.
+const TAG_AND_POLISH: i32 = 4;
+const WORKFLOW_ONLY: i32 = 5;
+const WORKFLOW_DONE: i32 = 1;
+const REWRITE_APPLIED: i32 = 2;
+
 enum Job {
     Load {
         install: bool,
@@ -176,7 +188,7 @@ enum Job {
     Record(Receiver<Frame>, String, Vec<String>),
     Polish {
         text: CString,
-        apple: bool,
+        stage: i32,
         preview: bool,
         options: tagger::Options,
     },
@@ -192,11 +204,7 @@ static PREVIEW_JOBS: OnceLock<SyncSender<Job>> = OnceLock::new();
 // Copy both strings before returning to AppKit. Preview never enters the
 // recording state machine, history, clipboard, or replay.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn preview_output(
-    input: *const c_char,
-    json: *const c_char,
-    apple: bool,
-) -> bool {
+unsafe extern "C" fn preview_output(input: *const c_char, json: *const c_char, stage: i32) -> bool {
     let Some(queue) = PREVIEW_JOBS.get() else {
         return false;
     };
@@ -207,7 +215,7 @@ unsafe extern "C" fn preview_output(
     queue
         .try_send(Job::Polish {
             text,
-            apple,
+            stage,
             options,
             preview: true,
         })
@@ -301,32 +309,45 @@ fn worker(rx: Receiver<Job>) {
             }
             Job::Polish {
                 text,
-                apple,
+                stage,
                 preview,
                 options,
             } => {
-                let (tagged, success) =
-                    tagger::process(tagger.as_ref(), text.to_str().unwrap_or_default(), &options);
-                let mut output = CString::new(tagged).unwrap_or(text);
-                let mut refined = None;
-                if !options.instructions.is_empty() {
-                    if let Ok(rules) = CString::new(options.instructions) {
-                        refined =
-                            take_string(unsafe { instruct_text(output.as_ptr(), rules.as_ptr()) });
-                    }
-                } else if apple
+                // Stages match preferences.h. Technical text skips both the tagger
+                // and Apple rewrite but can still use the local workflow.
+                let (mut output, success) = if stage == WORKFLOW_ONLY {
+                    (text, false)
+                } else {
+                    let (tagged, success) = tagger::process(
+                        tagger.as_ref(),
+                        text.to_str().unwrap_or_default(),
+                        &options,
+                    );
+                    (CString::new(tagged).unwrap_or(text), success)
+                };
+                let mut report = 0;
+                if stage == TAG_AND_POLISH
+                    && !options.has_instructions
                     && output.to_str().is_ok_and(|s| {
                         s.encode_utf16().count() <= 500 && !s.contains(['\n', '@', '/', '_', '`'])
                     })
+                    && let Some(clean) = take_string(unsafe { polish_text(output.as_ptr()) })
                 {
-                    refined = take_string(unsafe { polish_text(output.as_ptr()) });
+                    output = clean;
+                    report |= REWRITE_APPLIED;
                 }
-                let applied = refined.is_some();
-                output = refined.unwrap_or(output);
+                if !options.workflow.is_empty()
+                    && let Ok(json) = CString::new(options.workflow)
+                    && let Some(done) = take_string(unsafe {
+                        run_workflow(output.as_ptr(), json.as_ptr(), stage == WORKFLOW_ONLY, &mut report)
+                    })
+                {
+                    output = done;
+                }
                 if preview {
-                    unsafe { output_preview_ready(output.as_ptr(), success, applied) };
+                    unsafe { output_preview_ready(output.as_ptr(), success, report) };
                 } else {
-                    send(Event::Polished(output, success));
+                    send(Event::Polished(output, success, report & WORKFLOW_DONE != 0));
                 }
             }
             Job::Meet(file, lang, labels) => {
@@ -546,7 +567,7 @@ impl Hud {
             cancel,
         );
     }
-    fn finish(&mut self, text: CString, expanded: bool) {
+    fn finish(&mut self, text: CString, expanded: bool, completed: bool) {
         self.last = take_string(unsafe {
             finish_text(
                 text.as_ptr(),
@@ -557,6 +578,7 @@ impl Hud {
                     .saturating_duration_since(self.stopped)
                     .as_secs_f64(),
                 self.decoded.elapsed().as_secs_f64(),
+                completed,
             )
         })
         .or(Some(text));
@@ -590,14 +612,14 @@ impl Hud {
             self.raw = CString::new(original).unwrap_or_default();
         }
         match stage {
-            1 | 4 => {
+            1 | TAG_AND_POLISH | WORKFLOW_ONLY => {
                 self.phase = Phase::Processing;
                 self.status("Cleaning up…", false);
                 if self
                     .jobs
                     .try_send(Job::Polish {
                         text: text.clone(),
-                        apple: stage == 4,
+                        stage,
                         preview: false,
                         options: take_string(unsafe { cleanup_options() })
                             .and_then(|s| serde_json::from_slice(s.as_bytes()).ok())
@@ -605,14 +627,14 @@ impl Hud {
                     })
                     .is_err()
                 {
-                    self.finish(text, false);
+                    self.finish(text, false, false);
                 }
             }
             3 => {
                 self.edit = Some(text);
                 self.begin_delivery(false);
             }
-            _ => self.finish(text, stage == 0),
+            _ => self.finish(text, stage == 0, false),
         }
     }
 
@@ -952,10 +974,10 @@ impl Hud {
             }
             Key(10) if self.phase == Idle => self.status("Ready to dictate", true),
             Key(11) if self.phase == Idle => self.status("Microphone denied", true),
-            Polished(text, success) => {
+            Polished(text, success, completed) => {
                 unsafe { cleanup_state(success) };
                 if self.phase.complete() {
-                    self.finish(text, false);
+                    self.finish(text, false, completed);
                 }
             }
             Preview(text) if self.phase == Recording && self.show_preview => {

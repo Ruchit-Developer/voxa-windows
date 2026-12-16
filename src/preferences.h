@@ -161,7 +161,7 @@ static atomic_int cleanupStatus;
 void cleanup_state(bool ready) { atomic_store(&cleanupStatus, ready ? 1 : -1); }
 
 // Stage codes shared with the Rust session. Negative outcomes never paste.
-enum { Expanded, Tag, ApplyRules, SelectionEdit, TagAndPolish, Empty=-1, Learned=-2, InvalidCommand=-3, NoSelection=-4 };
+enum { Expanded, Tag, ApplyRules, SelectionEdit, TagAndPolish, WorkflowOnly, Empty=-1, Learned=-2, InvalidCommand=-3, NoSelection=-4 };
 static NSString *prepareOutput(NSString *text,NSInteger mode,BOOL secure,int *stage) {
     if (mode!=LiteralMode && !isTechnicalInput(text,CleanMode)) text=cleanSpeech(text);
     if (!text.length) {
@@ -254,14 +254,16 @@ char *prepare_text(const char *raw,const char *lang, int *stage) {
     BOOL secure=protectedInput();
     if (localized && !secure) text=localizedSpeech(text,spokenLanguage);
     NSString *prepared=prepareOutput(text,sessionMode,secure,stage);
+    if (secure) sessionFlow=nil;
+    if (*stage==ApplyRules && sessionFlow && sessionMode!=LiteralMode) *stage=WorkflowOnly;
     return prepared ? strdup(prepared.UTF8String) : NULL;
 }
 
-char *finish_text(const char *raw, double seconds, bool expanded,const char *original,double decode,double cleanup) {
+char *finish_text(const char *raw, double seconds, bool expanded,const char *original,double decode,double cleanup,bool completed) {
     lastWasSnippet = expanded;
     NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
     NSString *text = [NSString stringWithUTF8String:raw];
-    if (!expanded) {
+    if (!expanded && !completed) {
         text = completeOutput(text,sessionMode,sessionFlow);
     }
     if (!protectedInput()) {

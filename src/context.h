@@ -81,11 +81,13 @@ static NSArray *visibleVocabulary(void) {
 
 static NSString *optionsJSON(NSInteger mode,NSDictionary *flow,BOOL preview) {
     NSMutableOrderedSet *vocab=[NSMutableOrderedSet orderedSet];
-    for (NSArray *pair in combinedRules(prefs(),mode)) {
+    for (NSArray *pair in (stepEnabled(flow,@"dictionary") ? combinedRules(prefs(),mode) : @[])) {
         if ([pair[1] length]<=96) [vocab addObject:pair[1]];
     }
+    NSData *snapshot=flow ? [NSJSONSerialization dataWithJSONObject:flow options:0 error:nil] : nil;
     NSDictionary *opts=@{@"vocabulary":vocab.array,@"screen":preview ? @[] : visibleVocabulary(),
-        @"instructions":flow[@"instructions"] ?: @"",
+        @"workflow":snapshot ? [[NSString alloc] initWithData:snapshot encoding:NSUTF8StringEncoding] : @"",
+        @"has_instructions":@([flow[@"instructions"] length]>0),
         @"developer":@(mode==DeveloperMode),@"sound":@([prefs() boolForKey:@"soundAlike"]),
         @"spoken":@([prefs() boolForKey:@"spokenFormatting"])};
     NSData *data=[NSJSONSerialization dataWithJSONObject:opts options:0 error:nil];

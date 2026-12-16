@@ -7,6 +7,33 @@ static NSTextView *sampleInput,*sampleResult,*instructions,*localRules,*layout;
 static NSButton *runButton,*removeFlow;
 static NSInteger previewMode;
 static NSDictionary *previewFlow;
+static NSMutableArray *editingSteps;
+static NSMutableSet *disabledSteps;
+static NSView *stepPanel;
+
+static void drawSteps(void) {
+    NSDictionary *titles=@{@"apple":@"Apple Intelligence instructions",@"dictionary":@"Dictionary",
+        @"rules":@"Workflow replacements",@"style":@"Base style",@"template":@"Template"};
+    for (NSView *child in stepPanel.subviews.copy) [child removeFromSuperview];
+    for (NSInteger i=0;i<(NSInteger)editingSteps.count;i++) {
+        NSString *key=editingSteps[i];
+        CGFloat y=i*40;
+        NSButton *toggle=[NSButton checkboxWithTitle:titles[key] target:controller action:@selector(toggleStep:)];
+        toggle.identifier=key;
+        toggle.state=[disabledSteps containsObject:key] ? NSControlStateValueOff : NSControlStateValueOn;
+        toggle.frame=NSMakeRect(0,y+6,262,22);
+        [stepPanel addSubview:toggle];
+        for (NSInteger delta=-1;delta<=1;delta+=2) {
+            NSButton *button=[NSButton buttonWithTitle:delta<0 ? @"↑" : @"↓" target:controller action:@selector(moveStep:)];
+            button.identifier=key;
+            button.tag=delta;
+            button.enabled=i+delta>=0 && i+delta<(NSInteger)editingSteps.count;
+            button.frame=NSMakeRect(delta<0 ? 268 : 310,y,42,32);
+            button.toolTip=[NSString stringWithFormat:@"Move %@ %@",titles[key],delta<0 ? @"up" : @"down"];
+            [stepPanel addSubview:button];
+        }
+    }
+}
 
 static void fillModes(NSPopUpButton *picker,id choice,BOOL inherit) {
     [picker removeAllItems];
@@ -67,6 +94,9 @@ static void describeMode(void) {
 }
 static void showFlow(void) {
     NSDictionary *flow=flowFor(prefs(),workflow.selectedItem.representedObject);
+    editingSteps=orderedSteps(flow).mutableCopy;
+    disabledSteps=[NSMutableSet set];
+    for (NSString *key in editingSteps) if (!stepEnabled(flow,key)) [disabledSteps addObject:key];
     flowName.stringValue=flow[@"name"] ?: @"";
     [basePicker selectItemAtIndex:[basePicker indexOfItemWithRepresentedObject:flow[@"base"] ?: @0]];
     instructions.string=flow[@"instructions"] ?: @"";
@@ -104,17 +134,17 @@ static void reloadOutput(void) {
     showSite();
 }
 #if defined(VOXA_MODEL) || defined(VOXA_TEST_PREVIEW)
-extern bool preview_output(const char *,const char *,bool);
+extern bool preview_output(const char *,const char *,int);
 #else
-static bool preview_output(const char *text,const char *json,bool apple) { return false; }
+static bool preview_output(const char *text,const char *json,int stage) { return false; }
 #endif
-void output_preview_ready(const char *text,bool success,bool refined) {
+void output_preview_ready(const char *text,bool success,int report) {
     @autoreleasepool {
         NSString *s=[NSString stringWithUTF8String:text];
         dispatch_async(dispatch_get_main_queue(),^{
-            sampleResult.string=completeOutput(s,previewMode,previewFlow);
-            testNote.stringValue=refined ? @"Apple Intelligence applied." :
-                [previewFlow[@"instructions"] length] ? @"AI skipped. Showing local rules." :
+            sampleResult.string=(report & WorkflowDone) ? s : completeOutput(s,previewMode,previewFlow);
+            testNote.stringValue=(report & RewriteApplied) ? @"Apple Intelligence applied." :
+                (report & RewriteSkipped) ? @"AI skipped. Showing local rules." :
                 success ? @"Hex cleanup applied." : @"Using local rules.";
             runButton.enabled=YES;
             testMode.enabled=YES;
@@ -141,12 +171,13 @@ void output_preview_ready(const char *text,bool success,bool refined) {
     int stage;
     NSString *prepared=prepareOutput(s,previewMode,NO,&stage);
     if (!prepared) { testNote.stringValue=@"Only filler words found."; return; }
+    if (stage==ApplyRules && previewFlow && previewMode!=LiteralMode) stage=WorkflowOnly;
     if (stage==ApplyRules) {
         sampleResult.string=completeOutput(prepared,previewMode,previewFlow);
         testNote.stringValue=@"No model needed.";
         return;
     }
-    if (sessionBusy || meetingBusy || importBusy || !preview_output(prepared.UTF8String,optionsJSON(previewMode,previewFlow,YES).UTF8String,stage==TagAndPolish)) {
+    if (sessionBusy || meetingBusy || importBusy || !preview_output(prepared.UTF8String,optionsJSON(previewMode,previewFlow,YES).UTF8String,stage)) {
         testNote.stringValue=@"Busy. Try again shortly.";
         return;
     }
@@ -154,6 +185,33 @@ void output_preview_ready(const char *text,bool success,bool refined) {
     runButton.enabled=NO;
     testMode.enabled=NO;
     sampleInput.editable=NO;
+}
+- (void)toggleStep:(NSButton *)button {
+    if (button.state==NSControlStateValueOn) [disabledSteps removeObject:button.identifier];
+    else [disabledSteps addObject:button.identifier];
+}
+- (void)moveStep:(NSButton *)button {
+    NSInteger i=[editingSteps indexOfObject:button.identifier];
+    if (i==NSNotFound || !button.enabled) return;
+    [editingSteps exchangeObjectAtIndex:i withObjectAtIndex:i+button.tag];
+    drawSteps();
+}
+- (void)editSteps:(id)sender {
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=@"Output steps";
+    alert.informativeText=@"Steps run from top to bottom after speech cleanup. Uncheck a step to skip it. Save the workflow to keep your changes.";
+    NSArray *previous=editingSteps.copy;
+    NSSet *disabled=disabledSteps.copy;
+    stepPanel=[[VoxaPage alloc] initWithFrame:NSMakeRect(0,0,360,editingSteps.count*40)];
+    drawSteps();
+    alert.accessoryView=stepPanel;
+    [alert addButtonWithTitle:@"Done"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal]!=NSAlertFirstButtonReturn) {
+        editingSteps=previous.mutableCopy;
+        disabledSteps=disabled.mutableCopy;
+    } else flowNote.stringValue=@"Steps updated. Save the workflow to apply them.";
+    stepPanel=nil;
 }
 - (void)flowSelected:(id)sender { showFlow(); }
 - (void)saveFlow:(id)sender {
@@ -171,7 +229,7 @@ void output_preview_ready(const char *text,bool success,bool refined) {
     if (instructions.string.length>600 || localRules.string.length>4000 || layout.string.length>1000) {
         flowNote.stringValue=@"Limit AI to 600, rules to 4,000 and layout to 1,000.";return;
     }
-    flows[key]=@{@"name":name,@"base":basePicker.selectedItem.representedObject,@"rules":localRules.string,
+    flows[key]=@{@"steps":editingSteps.copy,@"disabledSteps":disabledSteps.allObjects,@"name":name,@"base":basePicker.selectedItem.representedObject,@"rules":localRules.string,
         @"instructions":[instructions.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet],@"format":layout.string};
     [prefs() setObject:flows forKey:@"workflows"];
     reloadOutput();
@@ -244,7 +302,8 @@ static void buildOutput(NSView *page) {
     paragraph(v,0,386,540,@"Runs locally without editor context, voice actions or pasting. Samples stay out of history and replay.");
 
     v=outputTabs[1];
-    workflow=outputPicker(v,0,0,326,@selector(flowSelected:));
+    workflow=outputPicker(v,0,0,230,@selector(flowSelected:));
+    action(v,NSMakeRect(240,0,96,31),@"Steps…",@selector(editSteps:),0,Surface,Primary);
     removeFlow=action(v,NSMakeRect(347,0,83,31),@"Delete…",@selector(deleteFlow:),0,Surface,Destructive);
     action(v,NSMakeRect(441,0,99,31),@"Save",@selector(saveFlow:),0,Accent,White);
     flowName=outputField(v,48,326,@"Workflow name");
