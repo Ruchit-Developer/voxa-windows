@@ -60,6 +60,7 @@ In **Settings**, turn on **Save transcripts locally** to keep history. **Include
 Open **Recording** (Command + 8) and choose **Test input**. Allow microphone access if prompted and repeat the check. Speak the sample phrase for five seconds. The meter checks for silence, very quiet input and clipping. Only levels are measured. Closing the dashboard or leaving Recording stops the check. Choose a different microphone in Settings. Permission check also shows when Accessibility is missing and links to the current build in Finder.
 
 - **Live transcription** shows the latest provisional words above the recording indicator. Short utterances can finish before the first partial result. Only the final text is delivered. Detected protected fields suppress previews.
+- **Playback during dictation** keeps the current volume by default. Choose 50% or 25% of the starting output level, or mute the Mac’s default output. This affects all apps playing through that device. Leave the separate pause option off to keep Music and TV playing. Microphone gain, meetings and mic tests are unaffected. When dictation ends, including cancellation or an audio error, Voxa restores the original device only if it is still connected and its adjusted control is unchanged. Unsupported outputs such as fixed-volume displays may ignore the setting.
 - **Pause Music and TV during dictation** is off by default. Enable it in Recording and allow macOS Automation access for each running player when prompted. You can review access under System Settings → Privacy & Security → Automation. Voxa checks playback asynchronously, so the first moments of audio may still be captured. It resumes only a track it paused that is still paused at the same position when dictation stops, including Esc and recording errors. A seek, track change, player quit or unavailable playback information can leave playback paused. Browser tabs and other players are unsupported. Meetings and microphone checks do not control playback.
 - **Keep microphone warm** is off by default. On devices with timestamped buffers it keeps the input open for five seconds after capture and discards idle audio. The macOS microphone indicator stays on during that time.
 - **Smart spacing** starts enabled. **Live transcription** is off by default. In Clean mode, spacing reads at most one character on either side of an empty selection using Accessibility. Unsupported fields, selections and technical inputs keep the original spacing.
@@ -200,7 +201,7 @@ This private build has no release feed. Running `VOXA_SIGNING_IDENTITY=- ./build
 
 ## Verification
 
-Run `./tests/media.sh` for simulated player state changes, cancellation and Automation failures.
+Run `./tests/media.sh` for simulated player state changes, cancellation, Automation failures, manual volume changes and output switches.
 
 Run `bash tests/meeting.sh` with the verified speaker model in the build cache or installed to check a synthetic two-speaker meeting. Next run `python3 tests/integrations.py` for the CLI, MCP and local HTTP API. With the Sortformer fixture in `target/`, run `VOXA_TEST_LIVE_MEETING=1 cargo test --locked live_meeting_fixture` to replay synthesized audio through the microphone channel without opening any devices.
 
