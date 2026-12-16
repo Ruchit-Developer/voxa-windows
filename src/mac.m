@@ -26,6 +26,7 @@ bool copy_text(const char *);
 #include "preferences.h"
 #include "audio_file.h"
 #include "capture.h"
+#include "media.h"
 #include "shortcuts.h"
 #include "dashboard.h"
 

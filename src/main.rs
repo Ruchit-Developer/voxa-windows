@@ -61,6 +61,8 @@ unsafe extern "C" {
     fn start_audio(sink: *const c_void) -> bool;
     fn stop_audio();
     fn preview_allowed() -> bool;
+    fn begin_media_pause();
+    fn end_media_pause();
     fn remember();
     fn paste_text(text: *const c_char) -> i32;
     fn copy_text(text: *const c_char) -> bool;
@@ -480,6 +482,7 @@ impl Hud {
             self.stopped = Instant::now();
             unsafe {
                 stop_audio();
+                end_media_pause();
                 sound(false);
             };
             let lost = sink.failed.load(Ordering::Acquire);
@@ -834,6 +837,7 @@ impl Hud {
                     return;
                 }
                 unsafe {
+                    begin_media_pause();
                     remember();
                     sound(true);
                 };
