@@ -314,6 +314,9 @@ static void refreshDictation(void) {
     [prefs() setObject:sender.selectedItem.representedObject forKey:@"input"];
     updateStatus();
 }
+- (void)playbackLevel:(NSPopUpButton *)sender {
+    [prefs() setInteger:sender.indexOfSelectedItem forKey:@"playbackLevel"];
+}
 - (void)toggle:(NSButton *)sender {
     [prefs() setBool:sender.state==NSControlStateValueOn forKey:sender.identifier];
     if ([sender.identifier isEqual:@"autoLearn"] && !sender.state) stopLearning();

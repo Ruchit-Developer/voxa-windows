@@ -1,3 +1,5 @@
+#include "ducking.h"
+
 // Music and TV share the scripting codes below. Address the running process
 // directly so a playback command never launches (or relaunches) a player.
 typedef NSAppleEventDescriptor *MediaEvent;
@@ -69,6 +71,7 @@ static dispatch_queue_t mediaQueues[2];
 static dispatch_group_t mediaRestores;
 
 void end_media_pause(void) {
+    restorePlayback();
     [mediaSession enumerateObjectsUsingBlock:^(VoxaMediaPause *pause, NSUInteger i, BOOL *stop) {
         pause.ended=YES;
         dispatch_group_async(mediaRestores,mediaQueues[i], ^{ [pause resume]; });
@@ -77,7 +80,9 @@ void end_media_pause(void) {
 }
 
 void begin_media_pause(void) {
-    if (mediaSession || ![prefs() boolForKey:@"pauseMedia"]) return;
+    BOOL pausePlayers=[prefs() boolForKey:@"pauseMedia"];
+    NSInteger level=[prefs() integerForKey:@"playbackLevel"];
+    if (mediaSession || (!pausePlayers && !level)) return;
     if (!mediaRestores) {
         mediaRestores=dispatch_group_create();
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
@@ -87,6 +92,8 @@ void begin_media_pause(void) {
                 dispatch_group_wait(mediaRestores,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC));
             }];
     }
+    lowerPlayback(level);
+    if (!pausePlayers) return;
     NSMutableArray *session=[NSMutableArray array];
     for (NSString *bundle in @[@"com.apple.Music",@"com.apple.TV"]) {
         VoxaMediaPause *pause=[VoxaMediaPause new];
