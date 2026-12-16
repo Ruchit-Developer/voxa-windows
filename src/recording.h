@@ -123,11 +123,12 @@ static void buildRecording(NSView *v) {
     meter.indeterminate=NO;
     meter.maxValue=100;
     [card addSubview:meter];
-    check(v,211,@"Show live transcription while recording",@"livePreview");
-    check(v,246,@"Keep microphone warm for 5 seconds between dictations",@"keepWarm");
-    label(v,19,273,520,13,@"The mic stays active. Voxa discards audio between recordings.",Secondary,NO);
-    check(v,307,@"Add spaces around pasted text in Clean mode",@"smartSpacing");
-    check(v,342,@"Copy only instead of automatically pasting",@"copyOnly");
+    check(v,198,@"Pause Music and TV during dictation",@"pauseMedia");
+    check(v,229,@"Show live transcription while recording",@"livePreview");
+    check(v,260,@"Keep microphone warm for 5 seconds between dictations",@"keepWarm");
+    label(v,19,284,520,13,@"The mic stays active. Voxa discards audio between recordings.",Secondary,NO);
+    check(v,310,@"Add spaces around pasted text in Clean mode",@"smartSpacing");
+    check(v,341,@"Copy only instead of automatically pasting",@"copyOnly");
     box(v,NSMakeRect(0,384,540,1),Line,0);
     label(v,0,400,340,16,@"Permission check",Primary,YES);
     permissionGuide=label(v,0,431,540,13,@"",Secondary,NO);

@@ -8,6 +8,7 @@ fn main() {
         "output.h",
         "output_ui.h",
         "capture.h",
+        "media.h",
         "spacing.h",
         "shortcuts.h",
         "recording.h",
