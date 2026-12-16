@@ -129,7 +129,7 @@ const char *deliverSnippet(bool replay) {
         }
         if (!lastExpansion || paste_text(lastExpansion.UTF8String) != Sent) return "delivery failed";
         free(result);
-        result = strdup(board.value.UTF8String);
+        result = strdup([[board.items.firstObject stringForType:NSPasteboardTypeString] UTF8String]);
         pendingRestore();
         pendingRestore = nil;
         return result;
@@ -351,9 +351,10 @@ const char *tearSpeech(const char *input) {
     if ([self.scenario isEqual:@"unreadable"]) return nil;
     return super.pasteboardItems;
 }
-- (BOOL)setString:(NSString *)text forType:(NSString *)type {
-    if ([self.scenario isEqual:@"failed"]) return NO;
-    BOOL ok=[super setString:text forType:type];
+- (BOOL)writeObjects:(NSArray *)items {
+    if ([[items.firstObject types] containsObject:NSPasteboardTypeHTML]) return [super writeObjects:items];
+    if ([self.scenario isEqual:@"failed"]) { self.failWrite=YES; return NO; }
+    BOOL ok=[super writeObjects:items];
     if ([self.scenario isEqual:@"concurrent"]) {
         [self clearContents];
         self.value=@"new";

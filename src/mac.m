@@ -335,7 +335,7 @@ bool copy_text(const char *text) {
 }
 
 enum Delivery {
-    Sent = 1, Permission, Changed, Protected, Clipboard, Uncertain, Busy, Copied
+    Sent = 1, Permission, Changed, Protected, Clipboard, Uncertain, Busy, Copied, WaitingForPaste
 };
 
 static bool sameElement(AXUIElementRef a, AXUIElementRef b) {
@@ -373,6 +373,42 @@ bool modifiers_down(void) {
 
 #include "spacing.h"
 
+// AppKit requests promised text on first use. A pasteboard manager can also
+// trigger this callback, so arm it only after sending the paste event.
+@interface VoxaPaste : NSObject <NSPasteboardItemDataProvider>
+@property(copy) NSString *text;
+@property(atomic) BOOL armed;
+@property NSInteger token;
+@property(copy) NSArray *saved;
+@property(strong) NSPasteboard *board;
+@end
+
+static VoxaPaste *pendingPaste;
+
+@implementation VoxaPaste
+- (void)finish {
+    // Both callbacks run on the main queue. A stale deadline must not release
+    // the next paste or restore over a copy made by the user.
+    if (pendingPaste!=self) return;
+    pendingPaste=nil;
+    if (self.board.changeCount==self.token) {
+        [self.board prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+        if (self.saved.count) [self.board writeObjects:self.saved];
+    }
+    self.saved=nil;
+    self.text=nil;
+    restoring=false;
+}
+- (void)pasteboard:(NSPasteboard *)pb item:(NSPasteboardItem *)item provideDataForType:(NSString *)type {
+    NSString *text=self.text;
+    if (text && [item setString:text forType:type] && self.armed) {
+        // Return the data before replacing it. Allow follow-up reads in the same paste.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),
+                       dispatch_get_main_queue(),^{ [self finish]; });
+    }
+}
+@end
+
 // Every editor receives a paste event. Web editors can acknowledge an
 // AXSelectedText write without updating their document or firing input events.
 int paste_text(const char *text) {
@@ -384,7 +420,9 @@ int paste_text(const char *text) {
     if (!AXIsProcessTrusted()) return Permission;
     if (!stillFocused()) return Changed;
     if (protectedInput()) return Protected;
-    if (restoring || modifiers_down()) return Busy;
+    if (modifiers_down()) return Busy;
+    if (pendingPaste && pendingPaste.board.changeCount!=pendingPaste.token) [pendingPaste finish];
+    if (restoring) return WaitingForPaste;
     if (sessionHost && ![sessionHost isEqual:browserHost()]) return Changed;
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
     NSInteger before = pb.changeCount;
@@ -423,19 +461,24 @@ int paste_text(const char *text) {
         if (up) CFRelease(up);
         return Uncertain;
     }
-    // declareTypes clears the local-only option. Keep the token from preparation
-    // so a change during setString is never restored over.
-    NSInteger ours = [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-    bool wrote = [pb setString:payload forType:NSPasteboardTypeString];
-    restoring = true;
-    void (^restore)(void) = ^{
-        if (pb.changeCount == ours) {
-            // Restoring a snapshot must not advertise a previously private copy.
-            [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-            if (saved.count) [pb writeObjects:saved];
-        }
-        restoring = false;
-    };
+    static dispatch_once_t observeQuit;
+    dispatch_once(&observeQuit, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) { [pendingPaste finish]; }];
+    });
+    VoxaPaste *paste=[VoxaPaste new];
+    paste.text=payload;
+    paste.saved=saved;
+    paste.board=pb;
+    NSPasteboardItem *promise=[NSPasteboardItem new];
+    BOOL tracked=[promise setDataProvider:paste forTypes:@[NSPasteboardTypeString]];
+    restoring=true;
+    NSInteger ours=[pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+    paste.token=ours;
+    pendingPaste=paste;
+    BOOL wrote=tracked && [pb writeObjects:@[promise]];
+    if (!wrote && pb.changeCount==ours)
+        wrote=[pb setString:payload forType:NSPasteboardTypeString];
     // Pasteboard calls can block. Revalidate before posting the key pair.
     enum Delivery result=Sent;
     if (!wrote || pb.changeCount!=ours) result=Clipboard;
@@ -450,12 +493,13 @@ int paste_text(const char *text) {
         CGEventSetFlags(up,kCGEventFlagMaskCommand);
         CGEventPost(kCGHIDEventTap,down);
         CGEventPost(kCGHIDEventTap,up);
+        paste.armed=YES;
         if (learnAt && !learnAt.rangeValue.length && oldLength>=0 && learnAt.rangeValue.location<=(NSUInteger)oldLength)
             followPaste(payload,learnAt.rangeValue.location,oldLength+payload.length);
-        // Leave the text available until the web editor has handled the event.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1100*NSEC_PER_MSEC),
-                       dispatch_get_main_queue(),restore);
-    } else restore();
+        // Unread, eagerly materialized or unsupported promises still expire.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),
+                       dispatch_get_main_queue(),^{ [paste finish]; });
+    } else [paste finish];
     CFRelease(down);
     CFRelease(up);
     return result;

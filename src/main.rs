@@ -603,7 +603,13 @@ impl Hud {
     fn deliver(&mut self, cx: &mut Context<Self>) {
         let result =
             unsafe { paste_text(self.edit.as_ref().or(self.last.as_ref()).unwrap().as_ptr()) };
-        if result == 7 && self.since.elapsed() < Duration::from_millis(1500) {
+        // A previous unread paste can hold the clipboard for four seconds.
+        let retry_ms = match result {
+            7 => 1500,
+            9 => 4250,
+            _ => 0,
+        };
+        if self.since.elapsed() < Duration::from_millis(retry_ms) {
             let revision = self.revision;
             cx.spawn(async move |_, _| {
                 Timer::after(Duration::from_millis(25)).await;
@@ -647,7 +653,7 @@ impl Hud {
             8 => self.status("Copied · ⌘V to paste", true),
             3 => self.status("Focus changed · Use replay", true),
             4 => self.status("Protected field · paste skipped", true),
-            5 => self.status("Clipboard busy · Use replay", true),
+            5 | 9 => self.status("Clipboard busy · Use replay", true),
             7 => self.status("Release keys · Use replay", true),
             _ => self.status("Check text · Copy last in Voxa", true),
         }
