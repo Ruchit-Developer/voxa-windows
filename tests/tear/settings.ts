@@ -3,7 +3,7 @@ import { choice, expect, host, test } from "@anomaly/tear/mbt";
 const { symbols } = dlopen(`${import.meta.dir}/../../target/tear-settings.dylib`, {
   tearSettings: { args: ["cstring", "cstring"], returns: "cstring" },
 });
-type Action = { op: "language" | "mode" | "template"; saved: object; expected: string };
+type Action = { op: "language" | "mode" | "template" | "learn"; saved: object; expected: string };
 const native = host<typeof symbols, Action, string>({
   open: () => symbols,
   act: (app, a) => app.tearSettings(Buffer.from(a.op + "\0"), Buffer.from(JSON.stringify(a.saved) + "\0")).toString(),

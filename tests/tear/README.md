@@ -141,6 +141,12 @@ without measuring line or branch coverage.
 | Saved settings and workflows | settings-language, settings-mode, settings-template |
 | Activity and dashboard | activity, history-search, navigation, dashboard-import |
 | Meeting completion and export | meeting-completion, meeting-export |
+| Advanced selection edits | advanced, advanced-insert, advanced-list |
+| Visible identifiers | vocab, vocab-address, vocab-window, vocab-caret |
+| Meeting summary extraction | minutes, minutes-address, minutes-cues |
+| Updates and integration controls | restart, copy-config |
+| Spoken symbols, quotes and breaks | spoken, spoken-amount, spoken-boundaries, spoken-break, spoken-lines, spoken-quote |
+| Spoken spelling commands | learn-command, learn-letters, learn-literal |
 
 ## Custom keyboard shortcuts
 
@@ -213,4 +219,55 @@ npx tear test settings-mode.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAEEAAAAA
 npx tear test settings-template.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAIDAAAAAMwASDs --twice
 npx tear test dashboard-import.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAECAAAAAMCt7E0 --twice
 npx tear test meeting-completion.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAEDAAAAAPi8g-E --twice
+```
+
+## Selection edits, visible identifiers, meeting summaries and controls
+
+The selection models exercise the native edit functions. Numeric commas
+stay inside single-line list items. Use a space after a comma to separate
+numeric items. Visible vocabulary uses a synthetic Accessibility field,
+a 4,096-unit read limit and a 64-term cap. The summary models use the
+local MCP process. The controls check restart eligibility and simulated
+clipboard failure without relaunching the app or using the system clipboard.
+All actions supply independent inputs.
+
+```sh
+npx tear test advanced-insert.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test advanced-list.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test vocab-address.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test vocab-window.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test vocab-window.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAEDAAAAAPi8g-E --twice
+npx tear test vocab-caret.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test minutes-address.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test minutes-cues.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test restart.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAAEAAAAAL_65rw --twice
+npx tear test copy-config.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAACAAAAAC-dh1Q --twice
+```
+
+## Spoken symbols and formatting commands
+
+The Rust bridge applies the production symbol and formatting passes in
+English before model inference. Each action supplies one transcript.
+The baseline checks ordinary commands. The regressions cover leading
+decimal points, numbers inside quotes, compound words, identifiers and
+commands split across existing line breaks.
+
+```sh
+npx tear test spoken-amount.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test spoken-boundaries.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAAGAAAAAM_YOeQ --twice
+npx tear test spoken-break.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test spoken-lines.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test spoken-quote.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+```
+
+## Spoken spelling commands
+
+These models run prepare_text on a learn command and apply the resulting
+rules to a second phrase. Each action starts with its own in-memory settings.
+The cases cover replacement, invalid commands, punctuation, accented letters
+and literal leading dots.
+
+```sh
+npx tear test learn-letters.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
+npx tear test learn-literal.tear.ts --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg --twice
 ```

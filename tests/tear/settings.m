@@ -1,11 +1,12 @@
 #import <Cocoa/Cocoa.h>
 
-// Read only this trial's settings, even if the application has saved preferences.
+// Keep all reads and writes inside this trial.
 @interface SettingsTrial : NSObject
-@property(nonatomic, strong) NSDictionary *values;
+@property(nonatomic, strong) NSMutableDictionary *values;
 @end
 static SettingsTrial *trial;
 @implementation SettingsTrial
+- (void)setObject:(id)value forKey:(NSString *)key { self.values[key]=value; }
 - (id)objectForKey:(NSString *)key { return self.values[key]; }
 - (NSInteger)integerForKey:(NSString *)key { return [self.values[key] integerValue]; }
 - (NSString *)stringForKey:(NSString *)key { return self.values[key]; }
@@ -26,8 +27,16 @@ const char *tearSettings(const char *operation,const char *json) {
     @autoreleasepool {
         free(result);
         trial=[SettingsTrial new];
-        trial.values=[NSJSONSerialization JSONObjectWithData:[@(json) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
-        if (!strcmp(operation,"language")) {
+        trial.values=[NSJSONSerialization JSONObjectWithData:[@(json) dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:NULL];
+        if (!strcmp(operation,"learn")) {
+            trial.values[@"voiceCommands"]=@YES;
+            sessionMode=CleanMode;
+            int stage;
+            NSString *command=[@"Voxa, learn " stringByAppendingString:trial.values[@"command"]];
+            free(prepare_text(command.UTF8String,"en",&stage));
+            NSString *output=rewrite(trial.values[@"input"],combinedRules(prefs(),CleanMode),nil);
+            result=strdup([NSString stringWithFormat:@"%@|%@",stage==Learned ? @"saved" : @"rejected",output].UTF8String);
+        } else if (!strcmp(operation,"language")) {
             result=speech_language();
         } else if (!strcmp(operation,"mode")) {
             id mode=outputChoice(prefs(),@"editor",@"example.org");

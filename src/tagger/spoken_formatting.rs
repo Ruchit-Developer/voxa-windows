@@ -65,9 +65,7 @@ fn apply_commands(transcript: &str, all_commands: bool) -> String {
     // Where the "unquote" closing an open "quote" starts.
     let mut pending_unquote: Option<(usize, usize)> = None;
     while index < chars.len() {
-        let word_start = index == 0
-            || !(chars[index - 1].is_alphanumeric()
-                || matches!(chars[index - 1], '-' | '\'' | '’'));
+        let word_start = starts_word(&chars, index);
         if let Some((start, end)) = pending_unquote
             && start == index
         {
@@ -106,6 +104,24 @@ fn apply_commands(transcript: &str, all_commands: bool) -> String {
     out
 }
 
+// Both passes must agree on boundaries, including identifiers and compounds.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '\'' | '’' | '_' | '@')
+}
+
+pub(super) fn starts_word(chars: &[char], index: usize) -> bool {
+    index == 0 || !word_char(chars[index - 1])
+}
+
+pub(super) fn ends_word(chars: &[char], index: usize) -> bool {
+    chars.get(index).is_none_or(|&c| !word_char(c))
+}
+
+pub(super) fn decimal_separator(chars: &[char], index: usize) -> bool {
+    matches!(chars.get(index), Some('.' | ','))
+        && chars.get(index + 1).is_some_and(char::is_ascii_digit)
+}
+
 /// The command whose words start at `start`, and where they end.
 fn command_at(chars: &[char], start: usize) -> Option<(Command, usize)> {
     COMMANDS.iter().find_map(|(words, command)| {
@@ -114,7 +130,7 @@ fn command_at(chars: &[char], start: usize) -> Option<(Command, usize)> {
             if number > 0 {
                 let spaces = chars[position..]
                     .iter()
-                    .take_while(|c| c.is_whitespace())
+                    .take_while(|&&c| is_space(c))
                     .count();
                 if spaces == 0 {
                     return None;
@@ -128,10 +144,7 @@ fn command_at(chars: &[char], start: usize) -> Option<(Command, usize)> {
                 }
             }
         }
-        let word_end = chars
-            .get(position)
-            .is_none_or(|next| !next.is_alphanumeric());
-        word_end.then_some((*command, position))
+        ends_word(chars, position).then_some((*command, position))
     })
 }
 
@@ -144,10 +157,7 @@ fn word_at(chars: &[char], start: usize, word: &str) -> Option<usize> {
             _ => return None,
         }
     }
-    chars
-        .get(position)
-        .is_none_or(|next| !next.is_alphanumeric())
-        .then_some(position)
+    ends_word(chars, position).then_some(position)
 }
 
 /// Where the first whole-word "unquote" after `from` starts, when some words
@@ -159,7 +169,7 @@ fn unquote_after(chars: &[char], from: usize) -> Option<(usize, usize)> {
         if matches!(chars[index], '\n' | '\r') {
             return None;
         }
-        if matches!(chars[index], '.' | '?' | '!') {
+        if matches!(chars[index], '.' | '?' | '!') && !decimal_separator(chars, index) {
             let close = skip(chars, index + 1, &[]);
             return (words > 0)
                 .then(|| close_at(chars, close).map(|end| (close, end)))
@@ -208,7 +218,7 @@ fn close_at(chars: &[char], index: usize) -> Option<usize> {
     })
 }
 
-fn is_space(c: char) -> bool {
+pub(super) fn is_space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\n' | '\r')
 }
 
@@ -222,10 +232,10 @@ fn trim_end(out: &mut String, also: &[char]) {
     }
 }
 
-fn skip(chars: &[char], mut index: usize, also: &[char]) -> usize {
+pub(super) fn skip(chars: &[char], mut index: usize, also: &[char]) -> usize {
     while chars
         .get(index)
-        .is_some_and(|&c| is_space(c) || also.contains(&c))
+        .is_some_and(|&c| is_space(c) || (also.contains(&c) && !decimal_separator(chars, index)))
     {
         index += 1;
     }

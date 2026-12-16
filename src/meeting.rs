@@ -2,7 +2,11 @@
 use super::{Frame, engine, import};
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{collections::HashSet, ffi::CString, sync::mpsc::Receiver};
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    sync::{LazyLock, mpsc::Receiver},
+};
 use transcribe_cpp::{
     DiarizeExtension, DiarizeOptions, Session, SortformerDiarizeOptions, SortformerPreset,
     SpeakerSegment,
@@ -26,17 +30,26 @@ pub struct Report {
 }
 
 pub fn summarize(text: &str) -> String {
+    static DECISION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:we agreed|we decided|decisions?|approved|we chose|we will go with)\b",
+        )
+        .unwrap()
+    });
+    static FOLLOW_UP: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:action items?|i will|i['’]ll|we need to|follow[ -]up|next steps?|please|by friday|assigned to)\b").unwrap()
+    });
     let mut seen = HashSet::new();
     let mut groups: [Vec<&str>; 3] = Default::default();
     let bytes = text.as_bytes();
     let ends = text
         .match_indices(['.', '?', '!', '\n', '。', '।'])
         .filter_map(|(i, mark)| {
-            // A period between digits belongs to the number, not the sentence.
+            // Keep internal dots in decimals, email addresses and domain names.
             if mark == "."
                 && i > 0
-                && bytes[i - 1].is_ascii_digit()
-                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && bytes[i - 1].is_ascii_alphanumeric()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)
             {
                 return None;
             }
@@ -47,37 +60,12 @@ pub fn summarize(text: &str) -> String {
     for end in ends {
         let s = text[start..end].trim();
         start = end;
-        let lower = s.to_lowercase();
-        if s.chars().count() < 4 || !seen.insert(lower.clone()) {
+        if s.chars().count() < 4 || !seen.insert(s.to_lowercase()) {
             continue;
         }
-        let kind = if [
-            "we agreed",
-            "we decided",
-            "decision",
-            "approved",
-            "we chose",
-            "we will go with",
-        ]
-        .iter()
-        .any(|p| lower.contains(p))
-        {
+        let kind = if DECISION.is_match(s) {
             1
-        } else if [
-            "action item",
-            "i will ",
-            "i'll ",
-            "i’ll ",
-            "we need to",
-            "follow up",
-            "next step",
-            "please ",
-            " by friday",
-            "assigned to",
-        ]
-        .iter()
-        .any(|p| lower.contains(p))
-        {
+        } else if FOLLOW_UP.is_match(s) {
             2
         } else {
             0

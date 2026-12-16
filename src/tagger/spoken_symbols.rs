@@ -10,7 +10,7 @@
 //! stay as they are. The commas, periods, and spaces a model puts around a
 //! spoken symbol go with it.
 
-use super::spoken_formatting::fold;
+use super::spoken_formatting::{decimal_separator, ends_word, fold, is_space, skip, starts_word};
 
 /// Which neighbour a symbol attaches to.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -74,7 +74,7 @@ pub fn apply(transcript: &str, language: &str) -> String {
     let mut floor = 0;
     let mut index = 0;
     while index < chars.len() {
-        let word_start = index == 0 || !chars[index - 1].is_alphanumeric();
+        let word_start = starts_word(&chars, index);
         if word_start && let Some((symbol, join, end)) = symbol_at(&chars, index, spanish) {
             index = emit(&mut out, &mut floor, symbol, join, &chars, end);
             continue;
@@ -97,7 +97,7 @@ fn symbol_at(chars: &[char], start: usize, spanish: bool) -> Option<(char, Join,
                 if number > 0 {
                     let spaces = chars[position..]
                         .iter()
-                        .take_while(|c| c.is_whitespace())
+                        .take_while(|&&c| is_space(c))
                         .count();
                     if spaces == 0 {
                         return None;
@@ -111,15 +111,8 @@ fn symbol_at(chars: &[char], start: usize, spanish: bool) -> Option<(char, Join,
                     }
                 }
             }
-            let word_end = chars
-                .get(position)
-                .is_none_or(|next| !next.is_alphanumeric());
-            word_end.then_some((*symbol, *join, position))
+            ends_word(chars, position).then_some((*symbol, *join, position))
         })
-}
-
-fn is_space(c: char) -> bool {
-    c.is_whitespace() && c != '\n'
 }
 
 /// Removes trailing spaces and model commas, never below `floor`.
@@ -130,16 +123,6 @@ fn trim_end(out: &mut String, floor: usize) {
     {
         out.pop();
     }
-}
-
-fn skip(chars: &[char], mut index: usize) -> usize {
-    while chars
-        .get(index)
-        .is_some_and(|&c| is_space(c) || matches!(c, ',' | '.' | '?' | '!'))
-    {
-        index += 1;
-    }
-    index
 }
 
 /// Writes `symbol` and returns where the text continues.
@@ -156,13 +139,14 @@ fn emit(
     }
     out.push(symbol);
     *floor = out.len();
-    let next = skip(chars, end);
+    let next = skip(chars, end, &[',', '.', '?', '!']);
     if join == Join::Previous
         && chars.get(next).is_some_and(|&c| {
-            !matches!(
-                c,
-                '\n' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '"'
-            )
+            decimal_separator(chars, next)
+                || !matches!(
+                    c,
+                    '\n' | '\r' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '"'
+                )
         })
     {
         out.push(' ');

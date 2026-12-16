@@ -152,7 +152,7 @@ void meeting_update(int code,const char *message) {
 // existing bundle path after verifying the newer build and releasing shortcuts.
 static BOOL updateIdle(void) {
     return !meetingBusy && !importBusy && !sessionBusy && !testingMic && !dashboard.attachedSheet &&
-        !meetingTurns.count && !restoring && (modelStatus!=0);
+        !meetingTurns.count && !restoring && (!runButton || runButton.enabled) && (modelStatus!=0);
 }
 static void checkLocalBuild(BOOL manual) {
     if (checkingUpdate) return;
@@ -255,7 +255,7 @@ static void meetingsTick(void) {
             options:NSJSONWritingPrettyPrinted error:NULL];
         payload=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
     }
-    if (copy_text(payload.UTF8String)) updateNote.stringValue=@"Copied to clipboard.";
+    updateNote.stringValue=copy_text(payload.UTF8String) ? @"Copied to clipboard." : @"Copy failed. Try again.";
 }
 @end
 static void buildMeetings(NSView *page) {

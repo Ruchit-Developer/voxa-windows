@@ -1,7 +1,7 @@
 import { dlopen } from "bun:ffi";
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 
-const { symbols } = dlopen(`${import.meta.dir}/../../target/tear-advanced.dylib`, {
+const { symbols } = dlopen(`${import.meta.dir}/../../target/tear.dylib`, {
   tearEditText: { args: ["cstring", "cstring"], returns: "cstring" },
 });
 type Action = { op: string; source: string; expected: string };

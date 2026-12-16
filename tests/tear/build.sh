@@ -9,7 +9,8 @@ build_bridge() {
     -framework ApplicationServices -o "../../target/$2.dylib"
 }
 build_bridge bridge tear
-for harness in lifecycle settings activity; do
+rustc --edition 2024 --crate-type cdylib spoken.rs -o ../../target/tear-spoken.dylib
+for harness in lifecycle settings activity vocab; do
   build_bridge "$harness" "tear-$harness"
 done
 xcrun swiftc -emit-library -module-cache-path ../../target/tear-swift-cache \

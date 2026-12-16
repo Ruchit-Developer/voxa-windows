@@ -104,13 +104,10 @@ static NSArray *commandParts(NSString *text, NSString *separator) {
     if ([right rangeOfString:separator options:NSCaseInsensitiveSearch].length) return nil;
     NSString *left = [text substringToIndex:split.location];
     // The whole command already had sentence punctuation removed. Keep
-    // literal punctuation in replacement operands such as .NET and .env.
-    if ([separator isEqual:@" with "]) {
-        NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
-        return @[[left stringByTrimmingCharactersInSet:space],
-                 [right stringByTrimmingCharactersInSet:space]];
-    }
-    return @[trimSpeech(left),trimSpeech(right)];
+    // literal punctuation in operands such as .NET and .env.
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    return @[[left stringByTrimmingCharactersInSet:space],
+             [right stringByTrimmingCharactersInSet:space]];
 }
 
 static BOOL learnSpelling(NSUserDefaults *store, NSString *command) {
@@ -118,8 +115,10 @@ static BOOL learnSpelling(NSUserDefaults *store, NSString *command) {
     if (parts.count != 2 || command.length > 120 || [command containsString:@"=>"] ||
         [command rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].length) return NO;
     NSString *key = parts[0], *value = parts[1];
-    if (!key.length || !value.length) return NO;
-    if ([value rangeOfString:@"^(?:[a-zA-Z][ -])+[a-zA-Z]$" options:NSRegularExpressionSearch].length)
+    // Ignore a dictation pause before "as" while preserving leading dots.
+    key=substitute(key,@"[ .,!?;:]+$",@"");
+    if (!trimSpeech(key).length || !trimSpeech(value).length) return NO;
+    if ([value rangeOfString:@"^(?:\\p{L}\\p{M}*[ -])+\\p{L}\\p{M}*$" options:NSRegularExpressionSearch].length)
         value = [substitute(value,@"[ -]",@"") capitalizedString];
     NSInteger line;
     NSMutableArray *rows = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"%@ => %@",key,value]];
@@ -205,10 +204,12 @@ static NSString *advancedEdit(NSString *command, NSString *source) {
     if ([@[@"bullet list",@"numbered list",@"remove bullets"] containsObject:cmd]) {
         NSMutableArray *lines=[NSMutableArray array];
         BOOL remove=[cmd isEqual:@"remove bullets"];
-        NSString *sep=remove || [source containsString:@"\n"] ? @"\n" : @",";
-        for (NSString *line in [source componentsSeparatedByString:sep]) {
+        // In single-line lists, keep numeric separators such as $1,200 intact.
+        NSString *items=remove || [source containsString:@"\n"] ? source :
+            substitute(source,@"(?<!\\d),|,(?!\\d)",@"\n");
+        for (NSString *line in [items componentsSeparatedByString:@"\n"]) {
             NSString *clean=substitute([line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet],
-                @"^(?:[-•*]|\\d+[.)]) +",@"");
+                @"^(?:[-•*]|\\d+[.)])\\h+",@"");
             if (!clean.length) continue;
             NSString *prefix=remove ? @"" : [cmd isEqual:@"bullet list"] ? @"• " :
                 [NSString stringWithFormat:@"%lu. ",lines.count+1];

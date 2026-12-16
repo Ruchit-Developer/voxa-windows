@@ -40,8 +40,9 @@ static NSArray *technicalTerms(NSString *text) {
     if (!text.length) return @[];
     NSMutableOrderedSet *terms=[NSMutableOrderedSet orderedSet];
     NSRegularExpression *pattern=[NSRegularExpression regularExpressionWithPattern:
-        @"(?<![\\w@./-])[A-Za-z][A-Za-z0-9_-]{2,47}(?![\\w@/-])" options:0 error:NULL];
+        @"(?<!\\S)\\S*@\\S*|(?<![\\w@./-])([A-Za-z][A-Za-z0-9_-]{2,47})(?![\\w@/-])" options:0 error:NULL];
     for (NSTextCheckingResult *m in [pattern matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
+        if ([m rangeAtIndex:1].location==NSNotFound) continue;
         NSString *w=[text substringWithRange:m.range];
         if ([w rangeOfString:@"[a-z][A-Z]|[A-Z]{2}[a-z]|^[A-Z]{3,8}$|[a-z]_[a-z]|[a-z]-[a-z]"
             options:NSRegularExpressionSearch].length) [terms addObject:w];
@@ -65,9 +66,15 @@ static NSArray *visibleVocabulary(void) {
     if (r.length) {
         NSUInteger start=r.location;
         NSValue *caret=axRange(kAXSelectedTextRangeAttribute);
-        if (r.length>4096 && caret && NSLocationInRange(caret.rangeValue.location,r))
-            start=MIN(NSMaxRange(r)-4096,MAX(r.location+2048,caret.rangeValue.location)-2048);
-        [visible appendString:readSlice(start,MIN(r.length,4096)) ?: @""];
+        // A caret can sit just after the last visible character.
+        NSUInteger pos=caret.rangeValue.location;
+        if (r.length>4096 && caret && pos>=r.location && pos<=NSMaxRange(r))
+            start=MIN(NSMaxRange(r)-4096,MAX(r.location+2048,pos)-2048);
+        // Drop partial tokens at clipped edges without reading beyond the budget.
+        NSString *slice=readSlice(start,MIN(r.length,4096)) ?: @"";
+        if (start>r.location) slice=substitute(slice,@"^\\S+",@"");
+        if (start+4096<NSMaxRange(r)) slice=substitute(slice,@"\\S+\\z",@"");
+        [visible appendString:slice];
     }
     return technicalTerms(visible);
 }

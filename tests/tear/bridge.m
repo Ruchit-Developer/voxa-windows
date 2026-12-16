@@ -411,3 +411,35 @@ const char *tearClipboard(const char *scenario) {
         return result;
     }
 }
+
+// Probe the restart decision only. Never launch a task or relaunch Voxa.
+bool tearRestartIdle(int work) {
+    @autoreleasepool {
+        modelStatus=1;
+        runButton=[NSButton new];
+        runButton.enabled=work!=1;
+        restoring=work==2;
+        meetingBusy=work==3;
+        BOOL idle=updateIdle();
+        runButton=nil;
+        restoring=meetingBusy=NO;
+        return idle;
+    }
+}
+
+// Failed writes must not leave a success message from a previous copy.
+bool tearCopyStatus(bool fail) {
+    @autoreleasepool {
+        TearBoard *pb=[TearBoard new];
+        pb.scenario=fail ? @"failed" : @"success";
+        board=pb;
+        updateNote=[NSTextField new];
+        updateNote.stringValue=@"Copied to clipboard.";
+        NSButton *button=[NSButton new];
+        button.tag=2;
+        [[VoxaController new] copyIntegration:button];
+        BOOL reported=[updateNote.stringValue isEqual:@"Copied to clipboard."];
+        board=nil;
+        return reported;
+    }
+}
