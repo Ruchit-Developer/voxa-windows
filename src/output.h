@@ -141,7 +141,7 @@ static BOOL validTemplate(NSString *format) {
 // A missing order is the pre-editor pipeline. Keep unknown IDs inert and
 // append newly available steps once, without rewriting stored workflows.
 static NSArray *defaultSteps(void) {
-    return @[@"apple",@"dictionary",@"rules",@"style",@"template"];
+    return @[@"apple",@"dictionary",@"rules",@"style",@"template",@"typescript"];
 }
 static NSArray *orderedSteps(NSDictionary *flow) {
     NSArray *known=defaultSteps();
@@ -152,11 +152,16 @@ static NSArray *orderedSteps(NSDictionary *flow) {
     return order.array;
 }
 static BOOL stepEnabled(NSDictionary *flow,NSString *key) {
+    if ([key isEqual:@"typescript"] && ![flow[@"scriptEnabled"] boolValue]) return NO;
     id disabled=flow[@"disabledSteps"];
     return ![disabled isKindOfClass:NSArray.class] || ![disabled containsObject:key];
 }
 
-enum { WorkflowDone=1, RewriteApplied=2, RewriteSkipped=4 };
+enum { WorkflowDone=1, RewriteApplied=2, RewriteSkipped=4,
+       ScriptApplied=8, ScriptUnavailable=16, ScriptFailed=32, ScriptTimeout=64 };
+#if defined(VOXA_MODEL) || defined(VOXA_TEST_SCRIPT)
+extern int run_typescript(const char *,const char *,unsigned char *,size_t);
+#endif
 #ifdef VOXA_MODEL
 extern char *instruct_text(const char *,const char *);
 #endif
@@ -175,6 +180,24 @@ static NSString *applySteps(NSString *text,NSInteger mode,NSDictionary *flow,BOO
 #endif
             *report|=result ? RewriteApplied : RewriteSkipped;
             if (result) {out=[NSString stringWithUTF8String:result] ?: out; free(result);}
+        } else if ([step isEqual:@"typescript"] && report) {
+            NSString *source=flow[@"script"];
+            int count=-1;
+            NSMutableData *bytes=[NSMutableData dataWithLength:65536];
+#if defined(VOXA_MODEL) || defined(VOXA_TEST_SCRIPT)
+            if ([source isKindOfClass:NSString.class] && source.length &&
+                strlen(source.UTF8String)==[source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+                count=run_typescript(source.UTF8String,out.UTF8String,bytes.mutableBytes,bytes.length);
+            else count=-2;
+#endif
+            NSString *result=count>0 && count<=(int)bytes.length ?
+                [[NSString alloc] initWithBytes:bytes.bytes length:count encoding:NSUTF8StringEncoding] : nil;
+            if (result.length) {
+                out=result;
+                *report|=ScriptApplied;
+            } else {
+                *report|=count==-1 ? ScriptUnavailable : count==-3 ? ScriptTimeout : ScriptFailed;
+            }
         } else if ([step isEqual:@"dictionary"]) {
             out=rewrite(out,combinedRules(prefs(),mode),nil);
         } else if ([step isEqual:@"rules"]) {

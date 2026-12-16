@@ -6,6 +6,7 @@ mod indicator;
 mod integrations;
 mod meeting;
 mod tagger;
+mod transform;
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
