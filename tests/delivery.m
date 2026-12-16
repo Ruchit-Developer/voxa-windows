@@ -71,15 +71,18 @@ static AXError readAttribute(AXUIElementRef element, CFStringRef name, CFTypeRef
 // In-memory pasteboard and event sink. No system clipboard or keyboard output.
 @interface FakeBoard : NSObject
 @property NSInteger changeCount;
+@property NSPasteboardContentsOptions options;
 @property(copy) NSString *value;
 @property(copy) NSArray *items;
 @end
 @implementation FakeBoard
 - (NSArray *)pasteboardItems { return self.items ?: @[]; }
-- (NSInteger)clearContents { self.changeCount++; self.value=nil; self.items=nil; return self.changeCount; }
-- (NSInteger)declareTypes:(NSArray *)types owner:(id)owner {
-    assert([types isEqual:@[NSPasteboardTypeString]] && !owner);
-    return [self clearContents];
+- (NSInteger)clearContents { return [self prepareForNewContentsWithOptions:0]; }
+- (NSInteger)prepareForNewContentsWithOptions:(NSPasteboardContentsOptions)options {
+    self.options=options;
+    self.value=nil;
+    self.items=nil;
+    return ++self.changeCount;
 }
 - (BOOL)writeObjects:(NSArray *)items { self.items=items; return YES; }
 - (BOOL)setString:(NSString *)text forType:(NSString *)type {
@@ -96,7 +99,7 @@ static void captureEvent(CGEventTapLocation where, CGEventRef event) {
     assert(CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode)==kVK_ANSI_V);
     assert(CGEventGetFlags(event)&kCGEventFlagMaskCommand);
     assert(CGEventGetType(event)==(events%2 ? kCGEventKeyUp : kCGEventKeyDown));
-    assert(board.value.length);
+    assert(board.value.length && board.options==NSPasteboardContentsCurrentHostOnly);
     events++;
 }
 #define CGEventPost captureEvent
@@ -535,13 +538,13 @@ int main(void) {
             assert([board.value isEqualToString:@"Sample"]);
             assert(paste_text("Sample")==Busy && events==prior+2);
             if ([bundle isEqualToString:@"com.openai.chat"]) {
-                [board clearContents];
-                board.value=@"New copy";
+                assert(copy_text("New copy") && !board.options);
                 pendingRestore();
                 assert([board.value isEqualToString:@"New copy"]);
             } else {
                 pendingRestore();
                 assert(!board.value && board.items.count==1);
+                assert(board.options==NSPasteboardContentsCurrentHostOnly);
                 assert([[board.items[0] stringForType:NSPasteboardTypeString] isEqual:@"Old copy"]);
                 assert([[board.items[0] stringForType:NSPasteboardTypeHTML] isEqual:@"<b>Old copy</b>"]);
             }
@@ -571,7 +574,8 @@ int main(void) {
         assert(paste_text("Sample")==Permission && events==12);
         [prefs() registerDefaults:@{@"copyOnly":@YES}];
         board=[FakeBoard new];
-        assert(paste_text("Copy only")==Copied && [board.value isEqual:@"Copy only"] && events==12);
+        [board prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+        assert(paste_text("Copy only")==Copied && !board.options && [board.value isEqual:@"Copy only"] && events==12);
         trusted=true;
         focusedField=CFSTR("password");
         remember();
