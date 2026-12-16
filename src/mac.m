@@ -422,14 +422,15 @@ int paste_text(const char *text) {
         if (up) CFRelease(up);
         return Uncertain;
     }
-    // Take the ownership token at declaration. A change during setString
-    // belongs to another writer and must never be restored over.
-    NSInteger ours = [pb declareTypes:@[NSPasteboardTypeString] owner:nil];
+    // declareTypes clears the local-only option. Keep the token from preparation
+    // so a change during setString is never restored over.
+    NSInteger ours = [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
     bool wrote = [pb setString:payload forType:NSPasteboardTypeString];
     restoring = true;
     void (^restore)(void) = ^{
         if (pb.changeCount == ours) {
-            [pb clearContents];
+            // Restoring a snapshot must not advertise a previously private copy.
+            [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
             if (saved.count) [pb writeObjects:saved];
         }
         restoring = false;
