@@ -2,7 +2,7 @@
 
 This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
 
-The workspace currently includes `voxa-core` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet.
+The workspace currently includes `voxa-core` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. It has no command/event layer yet.
 
 ## Runtime flow
 
