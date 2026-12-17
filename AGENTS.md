@@ -24,6 +24,8 @@ Keep inference, model loading, downloads and blocking waits off the UI thread. K
 
 ## Architecture
 
+Before changing crate boundaries, read the [architecture decisions and dependency review checklist](docs/architecture.md).
+
 **Today** the repository builds one macOS application. Rust owns the session and a model worker thread. GPUI draws the recording indicator. Objective-C and AppKit still handle the dashboard and much of the OS integration. Swift provides a Foundation Models cleanup bridge. The current build still needs the Apple toolchain.
 
 **Migration target** is a Rust Cargo workspace with a GPUI desktop app and a separate speech process. Use the [architecture issues](https://github.com/codeworksh/voxa/issues?q=is%3Aissue%20label%3Aarchitecture) to see which parts have landed. Check the actual checkout before assuming a crate, executable or platform exists.
