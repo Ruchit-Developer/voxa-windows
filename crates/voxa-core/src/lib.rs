@@ -17,3 +17,6 @@ pub struct Frame {
     /// Valid sample count in `data`; always <= `data.len()`.
     pub len: usize,
 }
+
+mod diagnostics;
+pub use diagnostics::Diagnostic;
