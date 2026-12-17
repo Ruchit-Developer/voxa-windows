@@ -738,9 +738,28 @@ int main(void) {
         pendingRestore();
         pendingRestore = nil;
         assert(!restoring && !board.items && events==16);
+        // Unicode and multiline payloads stay intact through stage and paste,
+        // and a repeated delivery attempt while the lease is armed cannot post
+        // a second keyboard shortcut.
+        board=[FakeBoard new];
+        NSPasteboardItem *savedItem=[NSPasteboardItem new];
+        [savedItem setString:@"prior" forType:NSPasteboardTypeString];
+        board.items=@[savedItem];
+        remember();
+        int beforeUnicode=events;
+        simulatedTime=0;
+        const char *unicode="héllo\n世界\n— Voilà";
+        assert(paste_text(unicode)==Sent && events==beforeUnicode+2);
+        assert([[board.items.firstObject stringForType:NSPasteboardTypeString]
+            isEqual:[NSString stringWithUTF8String:unicode]]);
+        assert(paste_text(unicode)==WaitingForPaste && events==beforeUnicode+2);
+        pendingRestore();
+        assert(!restoring && events==beforeUnicode+2);
+        pendingRestore=nil;
         secure=true;
         assert(paste_text("Sample")==Protected);
         secure=false;
+        board=nil;
         frontPid++;
         assert(paste_text("Sample")==Changed);
         frontPid--;
@@ -748,6 +767,7 @@ int main(void) {
         assert(paste_text("Sample")==Changed);
         focusedField=NULL;
         assert(paste_text("Sample")==Changed);
+        board=[FakeBoard new];
         remember();
         held=true;
         assert(paste_text("Sample")==Busy);
@@ -757,11 +777,11 @@ int main(void) {
         remember();
         assert(paste_text("Sample")==Changed);
         trusted=false;
-        assert(paste_text("Sample")==Permission && events==16);
+        assert(paste_text("Sample")==Permission && events==18);
         [prefs() registerDefaults:@{@"copyOnly":@YES}];
         board=[FakeBoard new];
         [board prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-        assert(paste_text("Copy only")==Copied && !board.options && [board.value isEqual:@"Copy only"] && events==16);
+        assert(paste_text("Copy only")==Copied && !board.options && [board.value isEqual:@"Copy only"] && events==18);
         trusted=true;
         focusedField=CFSTR("password");
         remember();

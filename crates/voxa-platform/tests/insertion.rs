@@ -1,0 +1,351 @@
+use voxa_platform::{
+    Authorization, Capability, Clipboard, Fallback, Permission, Platform, Restoration, Shortcuts,
+    SystemIntegration, Unavailable,
+    insertion::{
+        Blocked, DestinationState, InsertionFacility, InsertionOutcome, TextInsertion,
+        copy_manually, finish_insertion, insert_text,
+    },
+    permissions::Desktop,
+};
+
+#[derive(Default)]
+struct Mock {
+    insertion_access: Option<Authorization>,
+    clipboard: String,
+    generation: u64,
+    leased: Option<u64>,
+    restore_count: usize,
+    probe_error: Option<Unavailable>,
+}
+
+impl Platform for Mock {
+    fn probe(&self, _: Capability) -> Result<(), Unavailable> {
+        self.probe_error.map_or(Ok(()), Err)
+    }
+}
+impl voxa_platform::Permissions for Mock {
+    fn authorization(&self, _: Permission) -> Result<Authorization, Unavailable> {
+        Ok(self.insertion_access.unwrap_or(Authorization::Granted))
+    }
+    fn request_permission(&mut self, _: Permission) -> Result<(), Unavailable> {
+        Ok(())
+    }
+}
+impl Shortcuts for Mock {
+    type Registration = ();
+    fn register(&mut self, _: voxa_platform::Shortcut) -> Result<(), Unavailable> {
+        Ok(())
+    }
+}
+struct Lease(u64);
+impl Clipboard for Mock {
+    type Lease = Lease;
+    fn copy(&mut self, text: &str) -> Result<(), Unavailable> {
+        self.clipboard = text.to_owned();
+        self.generation += 1;
+        self.leased = None;
+        Ok(())
+    }
+    fn stage_local(&mut self, text: &str) -> Result<Lease, Unavailable> {
+        if self.leased.is_some() {
+            return Err(Unavailable::TemporarilyUnavailable);
+        }
+        self.clipboard = text.to_owned();
+        self.generation += 1;
+        self.leased = Some(self.generation);
+        Ok(Lease(self.generation))
+    }
+    fn restore_if_current(&mut self, lease: Lease) -> Result<Restoration, Unavailable> {
+        self.restore_count += 1;
+        self.leased = None;
+        if lease.0 != self.generation {
+            return Ok(Restoration::PreservedNewerCopy);
+        }
+        self.clipboard = "old".into();
+        self.generation += 1;
+        Ok(Restoration::Restored)
+    }
+}
+impl SystemIntegration for Mock {
+    fn open_permission_settings(&mut self, _: Permission) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    fn set_launch_at_login(&mut self, _: bool) -> Result<(), Unavailable> {
+        Ok(())
+    }
+}
+
+struct FakeInsertion {
+    state: DestinationState,
+    modifiers: bool,
+    posts: usize,
+    insert_result: Option<Unavailable>,
+    ticks: Option<usize>,
+    changed_on_tick: usize,
+    modifier_on_tick: Option<usize>,
+}
+
+impl TextInsertion for FakeInsertion {
+    type Target = &'static str;
+    fn capture(&mut self) -> Result<Self::Target, Unavailable> {
+        Ok("window")
+    }
+    fn check(&mut self, _: &Self::Target) -> DestinationState {
+        if let Some(ticks) = &mut self.ticks {
+            *ticks += 1;
+            if *ticks == self.changed_on_tick {
+                return DestinationState::Changed;
+            }
+        }
+        self.state
+    }
+    fn modifiers_down(&mut self) -> bool {
+        if let Some(ticks) = &mut self.ticks {
+            *ticks += 1;
+            if self.modifier_on_tick == Some(*ticks) {
+                return true;
+            }
+        }
+        self.modifiers
+    }
+    fn insert(&mut self, _: &Self::Target) -> Result<(), Unavailable> {
+        self.posts += 1;
+        match self.insert_result {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn insertion() -> FakeInsertion {
+    FakeInsertion {
+        state: DestinationState::Ready,
+        modifiers: false,
+        posts: 0,
+        insert_result: None,
+        ticks: None,
+        changed_on_tick: 0,
+        modifier_on_tick: None,
+    }
+}
+
+#[test]
+fn unicode_and_multiline_text_is_staged_once_then_restored() {
+    let mut platform = Mock::default();
+    let mut target = insertion();
+    let text = "héllo\n世界\n— Voilà";
+    let outcome = insert_text(&mut platform, &mut target, &"window", text);
+    let InsertionOutcome::Inserted(lease) = outcome else {
+        panic!("expected insertion")
+    };
+    assert_eq!(target.posts, 1);
+    assert_eq!(platform.clipboard, text);
+    assert_eq!(platform.leased, Some(platform.generation));
+    assert_eq!(target.state, DestinationState::Ready);
+    assert_eq!(platform.restore_count, 0);
+    // A second insertion cannot reuse the active temporary lease or post twice.
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", text),
+        InsertionOutcome::Blocked(Blocked::ClipboardBusy)
+    ));
+    assert_eq!(target.posts, 1);
+    assert_eq!(
+        finish_insertion(&mut platform, lease),
+        Ok(Restoration::Restored)
+    );
+    assert_eq!(platform.clipboard, "old");
+    assert_eq!(platform.restore_count, 1);
+}
+
+#[test]
+fn newer_copy_during_paste_is_preserved() {
+    let mut platform = Mock::default();
+    let mut target = insertion();
+    let InsertionOutcome::Inserted(lease) =
+        insert_text(&mut platform, &mut target, &"window", "Sample")
+    else {
+        panic!("expected insertion")
+    };
+    platform.copy("Newer copy").unwrap();
+    assert_eq!(
+        finish_insertion(&mut platform, lease),
+        Ok(Restoration::PreservedNewerCopy)
+    );
+    assert_eq!(platform.clipboard, "Newer copy");
+}
+
+#[test]
+fn missing_permission_and_changed_focus_never_post_or_touch_clipboard() {
+    let mut platform = Mock {
+        insertion_access: Some(Authorization::Denied),
+        ..Mock::default()
+    };
+    let mut target = insertion();
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::Permission(Permission::TextInsertion))
+    ));
+    assert_eq!(target.posts, 0);
+    assert_eq!(platform.generation, 0);
+
+    platform.insertion_access = Some(Authorization::Granted);
+    target.state = DestinationState::Changed;
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::ChangedDestination)
+    ));
+    assert_eq!(target.posts, 0);
+    assert_eq!(platform.restore_count, 0);
+    assert_eq!(platform.generation, 0);
+}
+
+#[test]
+fn focus_change_after_staging_restores_and_never_posts() {
+    let mut platform = Mock::default();
+    // Pre-check and both modifier probes pass. The second check happens after
+    // staging and reports Changed. Temporary copy restores without a paste.
+    let mut target = FakeInsertion {
+        ticks: Some(0),
+        changed_on_tick: 4,
+        ..insertion()
+    };
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::ChangedDestination)
+    ));
+    assert_eq!(target.posts, 0);
+    assert_eq!(platform.restore_count, 1);
+    assert_eq!(platform.clipboard, "old");
+}
+
+#[test]
+fn held_modifiers_after_staging_restore_and_never_post() {
+    let mut platform = Mock::default();
+    // check (tick 1), modifiers before staging (tick 2), modifiers after
+    // staging (tick 3) reports held, so no paste is posted.
+    let mut target = FakeInsertion {
+        ticks: Some(0),
+        modifier_on_tick: Some(3),
+        ..insertion()
+    };
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::ModifiersDown)
+    ));
+    assert_eq!(target.posts, 0);
+    assert_eq!(platform.restore_count, 1);
+    assert_eq!(platform.clipboard, "old");
+}
+
+#[test]
+fn adapter_failure_restores_clipboard_without_retrying_paste() {
+    for (error, expected) in [
+        (
+            Unavailable::PermissionRequired(Permission::TextInsertion),
+            Blocked::Permission(Permission::TextInsertion),
+        ),
+        (Unavailable::Unsupported, Blocked::Unsupported),
+        (
+            Unavailable::TemporarilyUnavailable,
+            Blocked::ClipboardUnavailable,
+        ),
+    ] {
+        let mut platform = Mock::default();
+        let mut target = FakeInsertion {
+            insert_result: Some(error),
+            ..insertion()
+        };
+        let outcome = insert_text(&mut platform, &mut target, &"window", "Sample");
+        assert!(matches!(outcome, InsertionOutcome::Blocked(reason) if reason == expected));
+        assert_eq!(target.posts, 1);
+        assert_eq!(platform.restore_count, 1);
+        assert_eq!(platform.clipboard, "old");
+    }
+}
+
+#[test]
+fn protected_destination_blocks_without_paste() {
+    let mut platform = Mock::default();
+    let mut target = insertion();
+    target.state = DestinationState::Protected;
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::ProtectedDestination)
+    ));
+    target.state = DestinationState::Unavailable;
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::Unsupported)
+    ));
+    target.state = DestinationState::Ready;
+    target.modifiers = true;
+    assert!(matches!(
+        insert_text(&mut platform, &mut target, &"window", "Sample"),
+        InsertionOutcome::Blocked(Blocked::ModifiersDown)
+    ));
+    assert_eq!(target.posts, 0);
+    assert_eq!(platform.generation, 0);
+}
+
+#[test]
+fn manual_copy_fallback_is_explicit_and_platform_facilities_select_by_desktop() {
+    let mut platform = Mock::default();
+    copy_manually(&mut platform, "Sample").unwrap();
+    assert_eq!(platform.clipboard, "Sample");
+    for (desktop, portal, expected) in [
+        (
+            Desktop::MacOS,
+            false,
+            Some(InsertionFacility::MacOsAccessibility),
+        ),
+        (
+            Desktop::Windows,
+            false,
+            Some(InsertionFacility::WindowsSendInput),
+        ),
+        (Desktop::X11, false, Some(InsertionFacility::X11XTest)),
+        (
+            Desktop::Wayland,
+            true,
+            Some(InsertionFacility::WaylandRemoteDesktopPortal),
+        ),
+        (Desktop::Wayland, false, None),
+    ] {
+        assert_eq!(InsertionFacility::select(desktop, portal), expected);
+    }
+    assert_eq!(Blocked::PlatformUnavailable.fallback(), Fallback::Retry);
+    assert_eq!(
+        Blocked::ChangedDestination.fallback(),
+        Fallback::SelectTextManually
+    );
+    assert_eq!(
+        Blocked::Permission(Permission::TextInsertion).fallback(),
+        Fallback::ReviewPermission(Permission::TextInsertion)
+    );
+}
+
+#[test]
+fn unavailable_capability_blocks_before_staging_or_posting() {
+    for (error, expected) in [
+        (Unavailable::Unsupported, Blocked::Unsupported),
+        (
+            Unavailable::TemporarilyUnavailable,
+            Blocked::PlatformUnavailable,
+        ),
+        (
+            Unavailable::PermissionRequired(Permission::TextInsertion),
+            Blocked::Permission(Permission::TextInsertion),
+        ),
+    ] {
+        let mut platform = Mock {
+            probe_error: Some(error),
+            ..Mock::default()
+        };
+        let mut target = insertion();
+        let outcome = insert_text(&mut platform, &mut target, &"window", "Sample");
+        assert!(matches!(outcome, InsertionOutcome::Blocked(reason) if reason == expected));
+        assert_eq!(target.posts, 0);
+        assert_eq!(platform.generation, 0);
+        assert_eq!(platform.restore_count, 0);
+    }
+}

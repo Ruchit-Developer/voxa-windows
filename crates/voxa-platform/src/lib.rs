@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod insertion;
 pub mod permissions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

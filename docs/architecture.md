@@ -61,6 +61,12 @@ The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) define
 
 Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
 
+### Native text insertion
+
+Use [`voxa_platform::insertion`](../crates/voxa-platform/src/insertion.rs) to sequence delivery. `InsertionFacility::select` maps the active desktop to macOS Accessibility, Windows `SendInput`, X11 XTest or the Wayland RemoteDesktop portal. Unsupported Wayland sessions return `None` so the caller offers manual copy. Adapters capture the destination when recording starts and recheck permission, focus, modifiers and protection both before staging and immediately before posting.
+
+`insert_text` stages temporary local text through the clipboard lease, then posts exactly one native paste or insertion. Every blocked path restores the snapshot conditionally and returns a user action from `Blocked::fallback`. Never retry a paste internally. The caller keeps the returned lease and calls `finish_insertion` after the destination read grace period. `copy_manually` is an explicit user action and never runs automatically.
+
 ### Permission management
 
 Keep one `permissions::PermissionManager` per desktop session. Call `check` before capture or insertion and after returning from settings. Only `Access::Granted` permits proceeding to the next safety check. The manager tracks microphone and insertion independently and reports loss of a previous grant. Use `request` only from an explicit user action. A successful request is followed by a fresh authorization query. Further clicks cannot reopen an unresolved prompt. The adapter supplies the active desktop for remediation, including X11 or Wayland on Linux.
