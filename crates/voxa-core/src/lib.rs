@@ -3,6 +3,7 @@
 mod command;
 pub mod dispatch;
 mod event;
+pub mod snapshot;
 mod state;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
