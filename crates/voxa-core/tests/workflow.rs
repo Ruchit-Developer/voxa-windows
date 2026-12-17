@@ -540,3 +540,23 @@ fn multilingual_and_combining_text_preserves_configured_rules_and_script_steps()
     assert_eq!(report.script, Some(StepStatus::Applied));
     assert_eq!(backend.scripts, 1);
 }
+
+#[test]
+fn snippet_fallbacks_after_partial_fold_and_script_allows_tabs() {
+    let snippets = parse_rules("s => short\nß => sharp", false).unwrap();
+    assert_eq!(rewrite("ß", &[], &snippets), "sharp");
+    let mut backend = Backend {
+        script_result: Some(Ok("col1\tcol2\n".into())),
+        ..Backend::default()
+    };
+    let flow = Workflow {
+        steps: keys(&["typescript"]),
+        disabled: keys(&["apple", "dictionary", "rules", "style", "template"]),
+        script: "function transform(text: string): string { return text }".into(),
+        script_enabled: true,
+        ..Workflow::default()
+    };
+    let (out, report) = apply_workflow("sky", OutputMode::Clean, &flow, &[], false, &mut backend);
+    assert_eq!(out, "col1\tcol2\n");
+    assert_eq!(report.script, Some(StepStatus::Applied));
+}

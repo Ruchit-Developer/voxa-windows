@@ -272,10 +272,13 @@ fn expand_snippet(text: &str, snippets: &[Rule]) -> Option<String> {
         if folded_key.is_empty() || !folded.starts_with(&folded_key) {
             continue;
         }
-        let end = offsets
+        let Some(end) = offsets
             .iter()
             .find(|&&(offset, _)| offset == folded_key.len())
-            .map(|&(_, index)| index)?;
+            .map(|&(_, index)| index)
+        else {
+            continue;
+        };
         let rest: String = phrase[end..].iter().collect();
         if rest.trim_end_matches(trailing).is_empty() {
             return Some(pair.value.replace("\\n", "\n"));
@@ -502,10 +505,7 @@ fn valid_rewrite(input: &str, output: &str) -> bool {
 }
 
 fn valid_script(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.len() <= MAX_SCRIPT_TEXT_BYTES
-        && !text.contains('\0')
-        && !text.chars().any(|c| c.is_control() && c != '\n')
+    !text.trim().is_empty() && text.len() <= MAX_SCRIPT_TEXT_BYTES && !text.contains('\0')
 }
 
 fn numeric_tokens(text: &str) -> Vec<String> {
