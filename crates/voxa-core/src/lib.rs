@@ -25,3 +25,4 @@ mod diagnostics;
 pub use diagnostics::Diagnostic;
 
 pub mod task;
+pub mod workflow;

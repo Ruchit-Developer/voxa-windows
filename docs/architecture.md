@@ -61,6 +61,12 @@ The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) define
 
 Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
 
+### Output transformations and vocabulary
+
+Use [`voxa_core::workflow`](../crates/voxa-core/src/workflow.rs) for portable output processing. Workflows keep configured step order, duplicate and unknown identifiers are normalized, and toggles plus the script enable flag decide which steps run. Manual dictionary and snippet rules follow the existing longest-match, single-pass and case-insensitive semantics. Literal mode keeps manual dictionary rules and skips generated formatting, AI and scripts.
+
+Saved spellings for recognition come from dictionary entries before learned entries, deduplicated, limited to 64 UTF-16 units per term and 64 terms total. Optional AI rewrites validate numeric tokens and preserve the previous text on unavailable, timed-out or invalid output. Trusted script execution receives bounded input and preserves the previous text on failure or timeout. Desktop adapters implement `TransformBackend` and `StyleFormatter`; the legacy macOS app continues to use its existing Objective-C and Swift bridge until the UI migration lands.
+
 ### Native text insertion
 
 Use [`voxa_platform::insertion`](../crates/voxa-platform/src/insertion.rs) to sequence delivery. `InsertionFacility::select` maps the active desktop to macOS Accessibility, Windows `SendInput`, X11 XTest or the Wayland RemoteDesktop portal. Unsupported Wayland sessions return `None` so the caller offers manual copy. Adapters capture the destination when recording starts and recheck permission, focus, modifiers and protection both before staging and immediately before posting.
