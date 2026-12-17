@@ -238,6 +238,8 @@ See the [architecture and crate dependency rules](docs/architecture.md) for the 
 
 ## Verification
 
+The shared `voxa-core` crate has no native dependencies. On Linux or Windows, run `cargo check --locked -p voxa-core`; the macOS app and bundle still require Xcode and `./build.sh`.
+
 Run `./tests/media.sh` for simulated player state changes, cancellation, Automation failures, manual volume changes and output switches.
 
 Run `bash tests/meeting.sh` with the verified speaker model in the build cache or installed to check a synthetic two-speaker meeting. Next run `python3 tests/integrations.py` for the CLI, MCP and local HTTP API. With the Sortformer fixture in `target/`, run `VOXA_TEST_LIVE_MEETING=1 cargo test --locked live_meeting_fixture` to replay synthesized audio through the microphone channel without opening any devices.
