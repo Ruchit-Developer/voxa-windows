@@ -57,6 +57,17 @@ Here `A → B` means A may import B. The table lists allowed direct dependencies
 
 The core defines the audio and transcription interfaces and the audio chunk type. The desktop binary connects the audio producer to the speech client through a bounded channel. The client translates between core types and wire messages. The worker translates between wire messages and engine types. This keeps GPUI, native SDKs and inference libraries out of the shared contracts.
 
+## Build targets
+
+The root `voxa` package is the legacy macOS desktop. Its `build.rs` compiles the Objective-C and Swift bridges and links the macOS SDK frameworks only when Cargo's target OS is macOS. Other targets skip those steps, including cross-compilation to Linux or Windows, so shared crates remain checkable without Xcode.
+
+From the repository root:
+
+- On Linux or Windows: `cargo check --locked -p voxa-core`
+- On macOS: `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` for the app bundle
+
+Cross-compiling the desktop between macOS architectures uses the local macOS SDK. Cross-compiling to another OS does not produce a supported desktop app.
+
 ## Dependency review checklist
 
 - [ ] For each new workspace dependency, identify the importing crate and check the row above. Include optional features and target-specific dependencies. Document the reason for any new boundary.

@@ -9,18 +9,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 anyhow = "1"
 httparse = "1"
 regex = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-raw-window-handle = "0.6"
 async-channel = "2"
 sha2 = "0.10"
-transcribe-cpp = "0.6"
 voxa-core = { path = "crates/voxa-core" }
+
+# The root package is the legacy macOS desktop. Keep its window-system and
+# native inference dependencies out of non-macOS target builds so shared
+# crates can be checked on Linux and Windows without Xcode.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+raw-window-handle = "0.6"
+transcribe-cpp = "0.6"
 
 [build-dependencies]
 cc = "1"

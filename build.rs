@@ -1,4 +1,12 @@
 fn main() {
+    // Build scripts run on the host, so read Cargo's target metadata rather
+    // than using cfg!(target_os = ...). Cross-compiling to another OS must not
+    // invoke Xcode or link macOS frameworks.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" {
+        return;
+    }
+
     println!("cargo:rerun-if-changed=src/audio_file.h");
     println!("cargo:rerun-if-changed=src/library_ui.h");
     println!("cargo:rerun-if-changed=src/context.h");
@@ -18,11 +26,13 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/intelligence.h");
     println!("cargo:rerun-if-changed=src/Cleanup.swift");
+
     let out = std::env::var("OUT_DIR").unwrap();
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let arch = match target_arch.as_str() {
         "aarch64" => "arm64",
         "x86_64" => "x86_64",
-        _ => panic!("Unsupported Mac architecture"),
+        other => panic!("Unsupported macOS target architecture: {other}"),
     };
     let status = std::process::Command::new("xcrun")
         .args([

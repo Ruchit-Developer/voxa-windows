@@ -88,6 +88,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Change | Checks from the repository root |
 | --- | --- |
 | Rust logic | `cargo test --locked` and focused regression tests |
+| Shared core on Linux or Windows | `cargo check --locked -p voxa-core` |
 | Recording and inference | `bash tests/dictation.sh` and, after a debug build, `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` |
 | Shortcuts, secure fields, clipboard and replay | `bash tests/delivery.sh` |
 | Playback and volume restoration | `bash tests/media.sh` |
