@@ -71,7 +71,7 @@ static AXError readAttribute(AXUIElementRef element, CFStringRef name, CFTypeRef
 // In-memory pasteboard and event sink. No system clipboard or keyboard output.
 @interface FakeBoard : NSObject
 @property NSInteger changeCount;
-@property BOOL failWrite, unsupported;
+@property BOOL failWrite, unsupported, copyDuringRestore;
 @property NSPasteboardContentsOptions options;
 @property(copy) NSString *value;
 @property(copy) NSArray *items;
@@ -83,7 +83,13 @@ static AXError readAttribute(AXUIElementRef element, CFStringRef name, CFTypeRef
     self.options=options;
     self.value=nil;
     self.items=nil;
-    return ++self.changeCount;
+    NSInteger token = ++self.changeCount;
+    if (self.copyDuringRestore) {
+        self.copyDuringRestore = NO;
+        self.value = @"intervening copy";
+        self.changeCount++;
+    }
+    return token;
 }
 - (BOOL)writeObjects:(NSArray *)items {
     if (self.failWrite || self.unsupported) { self.unsupported=NO; return NO; }
@@ -718,6 +724,20 @@ int main(void) {
         pendingRestore();
         assert(!restoring && board.options==NSPasteboardContentsCurrentHostOnly);
         assert(events==16);
+        // A new copy between clearing the lease and writing saved formats
+        // must win, including the quit path. Never post another key event.
+        NSPasteboardItem *priorItem = [NSPasteboardItem new];
+        [priorItem setString:@"original" forType:NSPasteboardTypeString];
+        board.items = @[priorItem];
+        VoxaPaste *lease = [VoxaPaste snapshot:(NSPasteboard *)board];
+        assert([lease stageLocal:@"temporary"]);
+        [lease arm];
+        board.copyDuringRestore = YES;
+        [lease finish];
+        assert(!restoring && !board.items && [board.value isEqual:@"intervening copy"]);
+        pendingRestore();
+        pendingRestore = nil;
+        assert(!restoring && !board.items && events==16);
         secure=true;
         assert(paste_text("Sample")==Protected);
         secure=false;

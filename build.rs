@@ -19,6 +19,7 @@ fn main() {
         "media.h",
         "ducking.h",
         "spacing.h",
+        "pasteboard.h",
         "shortcuts.h",
         "recording.h",
     ] {
