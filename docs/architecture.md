@@ -2,7 +2,7 @@
 
 This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
 
-The workspace currently includes `voxa-core` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. It has no command/event layer yet.
+The workspace currently includes `voxa-core`, `voxa-platform` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
 
 ## Runtime flow
 
@@ -30,6 +30,52 @@ Arrows show messages and data. The desktop app owns a dictation from the first s
 - **Inside the app**, typed Rust commands and events connect services. GPUI renders snapshots. The core decides when to capture, cancel, retry and deliver. The CLI, local HTTP API and MCP can invoke the same workflows.
 - **Across processes**, the supervisor starts the child and negotiates a protocol version. Use framed control messages and binary PCM on stdin, framed replies on stdout and redacted diagnostics on stderr. A request ID identifies one attempt within a recording session.
 - **At the OS boundary**, Rust adapters report capabilities for macOS, Windows and Linux. Keep permission handling, shortcut registration, clipboard operations and text insertion behind interfaces the core can exercise with fakes.
+
+### Core command dispatch
+
+Create one `voxa_core::dispatch::command_channel()` per state owner. UI and shortcut producers clone the sender and call `try_send`. Surface a full queue for ordinary commands and handle disconnection as service shutdown. Stop and cancel use independent slots keyed by monotonically increasing session IDs. Pending cancellation takes precedence over stop and invalidates queued starts.
+
+Run `dispatch_next` on the core thread. It waits for work and passes accepted outcomes and a read-only view of the state to the service router. Hand off slow work to service workers. A rejected command returns a `CommandError` that can be converted to a `Diagnostic`. Dropping the last sender allows the receiver to drain and exit.
+
+### UI snapshots
+
+The state owner publishes a `UiSnapshot` through `snapshot::SnapshotPublisher` after applying commands or accepting service events. A new view awaits `Subscription::changed()` to read the latest projection, then awaits again for changes. Slow views skip intermediate states. Dropping a pending wait unregisters it immediately. Closing the publisher lets views read any final change before the subscription ends.
+
+Snapshots exclude transcript text and audio. They describe current state and cannot serve as a queue for actions such as text delivery.
+
+### Background work
+
+Keep the `Task` returned by `task::background_task` with the core owner. Submit its one-shot job to a bounded service executor. The executor schedules work and signals the owner when the job finishes. If submission fails, drop the job so the owner can observe `WorkerStopped`.
+
+Cancel or drop the old task before replacing it. Workers check the cancellation token between bounded steps. Only the owner calls `try_apply` to consume a result, validate session events and publish state. Cancellation discards queued results immediately. Running native calls may continue until they return.
+
+### Service lifecycle
+
+On the core thread, pass dormant services to `lifecycle::Services::start` with dependencies first. A failed start requests cleanup of the partially initialized service and then its dependencies in reverse order. The startup error retains both the original cause and any cleanup failures.
+
+Call `shutdown` off the UI thread. Each service invalidates callbacks and cancels its tasks before returning an optional completion receiver. All waits share one budget. A timeout or disconnection is reported by service index and does not prevent later stop requests. Service stop hooks and destructors must return promptly. Dropping the owner without explicit shutdown still signals services in reverse order without waiting.
+
+### Platform services
+
+The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) defines permission, shortcut, clipboard and system integration contracts. Adapters implement `Platform::probe` on their owning thread, checking the current device and desktop session without prompting. Map unavailable capabilities to actions the user can take. Recheck on use because permissions and device availability can change.
+
+Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
+
+### Permission management
+
+Keep one `permissions::PermissionManager` per desktop session. Call `check` before capture or insertion and after returning from settings. Only `Access::Granted` permits proceeding to the next safety check. The manager tracks microphone and insertion independently and reports loss of a previous grant. Use `request` only from an explicit user action. A successful request is followed by a fresh authorization query. Further clicks cannot reopen an unresolved prompt. The adapter supplies the active desktop for remediation, including X11 or Wayland on Linux.
+
+### Per-user storage
+
+Use `paths::AppPaths::current()` to resolve directories without filesystem changes. Call `ensure` on a worker for just the directory being used. The resolver trusts per-user environment roots and rejects missing or relative mandatory roots. Callers still handle write failures and must respect history and retention settings.
+
+| Platform | Settings | History | Models | Temporary |
+| --- | --- | --- | --- | --- |
+| macOS | Application Support/Voxa/settings | Application Support/Voxa/history | Application Support/Voxa/models | Caches/Voxa/tmp |
+| Windows | APPDATA/Voxa/settings | LOCALAPPDATA/Voxa/history | LOCALAPPDATA/Voxa/models | LOCALAPPDATA/Voxa/Temp |
+| Linux | XDG_CONFIG_HOME/voxa | XDG_STATE_HOME/voxa/history | XDG_DATA_HOME/voxa/models | XDG_RUNTIME_DIR/voxa/tmp |
+
+macOS paths are relative to the user's Library. Linux uses the [XDG defaults](https://specifications.freedesktop.org/basedir/latest/) for missing or relative overrides and falls back to the per-user cache when the runtime directory is unset. Temporary files must be removed by their owner. The legacy app continues using macOS preferences for settings and history. No data is migrated by resolving paths.
 
 ## Why capture stays in the app
 

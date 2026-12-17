@@ -114,6 +114,10 @@ pub enum StateError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppState {
     last_session_id: u64,
+    // None until capture starts, then zero until the first preview.
+    pub(crate) last_preview: Option<u64>,
+    pub(crate) live_transcription: bool,
+    pub(crate) idle_unload_minutes: Option<u16>,
     recording: RecordingState,
     worker: WorkerReadiness,
     model: ModelSelection,
@@ -124,6 +128,9 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             last_session_id: 0,
+            last_preview: None,
+            live_transcription: false,
+            idle_unload_minutes: None,
             recording: RecordingState::Idle,
             worker: WorkerReadiness::NotStarted,
             model: ModelSelection::default(),
@@ -170,6 +177,7 @@ impl AppState {
         self.last_session_id = next;
         let session = SessionId(next);
         self.recording = RecordingState::Recording { session };
+        self.last_preview = None;
         self.error = None;
         Ok(session)
     }

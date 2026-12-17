@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/voxa-core", "crates/voxa-speech"]
+members = ["crates/voxa-core", "crates/voxa-platform", "crates/voxa-speech"]
 default-members = ["."]
 resolver = "3"
 

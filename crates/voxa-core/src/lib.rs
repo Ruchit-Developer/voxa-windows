@@ -1,6 +1,14 @@
 //! Shared, platform-independent contracts for Voxa.
 
+mod command;
+pub mod dispatch;
+mod event;
+pub mod lifecycle;
+pub mod snapshot;
 mod state;
+
+pub use command::{AppCommand, CommandError, CommandOutcome};
+pub use event::{AppEvent, InputChange};
 
 pub use state::{
     AppError, AppState, ModelSelection, RecordingState, SessionId, StateError, WorkerReadiness,
@@ -12,3 +20,8 @@ pub struct Frame {
     /// Valid sample count in `data`; always <= `data.len()`.
     pub len: usize,
 }
+
+mod diagnostics;
+pub use diagnostics::Diagnostic;
+
+pub mod task;

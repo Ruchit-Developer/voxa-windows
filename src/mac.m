@@ -15,14 +15,13 @@ static pid_t target;
 static BOOL lastWasSnippet;
 static AXUIElementRef field, targetWindow;
 
-static bool restoring;
+#include "pasteboard.h"
 static bool protectedInput(void);
 bool mic_allowed(void);
 bool paste_allowed(void);
 bool microphone(void);
 void ask_paste(void);
 void show_accessibility_setup(void);
-bool copy_text(const char *);
 #include "preferences.h"
 #include "audio_file.h"
 #include "capture.h"
@@ -328,12 +327,6 @@ bool preview_allowed(void) {
     return [prefs() boolForKey:@"livePreview"] && !protectedInput();
 }
 
-bool copy_text(const char *text) {
-    NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    [pb clearContents];
-    return [pb setString:[NSString stringWithUTF8String:text] forType:NSPasteboardTypeString];
-}
-
 enum Delivery {
     Sent = 1, Permission, Changed, Protected, Clipboard, Uncertain, Busy, Copied, WaitingForPaste
 };
@@ -373,42 +366,6 @@ bool modifiers_down(void) {
 
 #include "spacing.h"
 
-// AppKit requests promised text on first use. A pasteboard manager can also
-// trigger this callback, so arm it only after sending the paste event.
-@interface VoxaPaste : NSObject <NSPasteboardItemDataProvider>
-@property(copy) NSString *text;
-@property(atomic) BOOL armed;
-@property NSInteger token;
-@property(copy) NSArray *saved;
-@property(strong) NSPasteboard *board;
-@end
-
-static VoxaPaste *pendingPaste;
-
-@implementation VoxaPaste
-- (void)finish {
-    // Both callbacks run on the main queue. A stale deadline must not release
-    // the next paste or restore over a copy made by the user.
-    if (pendingPaste!=self) return;
-    pendingPaste=nil;
-    if (self.board.changeCount==self.token) {
-        [self.board prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-        if (self.saved.count) [self.board writeObjects:self.saved];
-    }
-    self.saved=nil;
-    self.text=nil;
-    restoring=false;
-}
-- (void)pasteboard:(NSPasteboard *)pb item:(NSPasteboardItem *)item provideDataForType:(NSString *)type {
-    NSString *text=self.text;
-    if (text && [item setString:text forType:type] && self.armed) {
-        // Return the data before replacing it. Allow follow-up reads in the same paste.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),
-                       dispatch_get_main_queue(),^{ [self finish]; });
-    }
-}
-@end
-
 // Every editor receives a paste event. Web editors can acknowledge an
 // AXSelectedText write without updating their document or firing input events.
 int paste_text(const char *text) {
@@ -421,22 +378,10 @@ int paste_text(const char *text) {
     if (!stillFocused()) return Changed;
     if (protectedInput()) return Protected;
     if (modifiers_down()) return Busy;
-    if (pendingPaste && pendingPaste.board.changeCount!=pendingPaste.token) [pendingPaste finish];
-    if (restoring) return WaitingForPaste;
+    if (VoxaPaste.busy) return WaitingForPaste;
     if (sessionHost && ![sessionHost isEqual:browserHost()]) return Changed;
-    NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    NSInteger before = pb.changeCount;
-    NSMutableArray *saved = [NSMutableArray array];
-    NSArray<NSPasteboardItem *> *items=pb.pasteboardItems;
-    if (!items) return Clipboard;
-    for (NSPasteboardItem *original in items) {
-        NSPasteboardItem *clone = [NSPasteboardItem new];
-        for (NSString *type in original.types) {
-            NSData *data = [original dataForType:type];
-            if (!data || ![clone setData:data forType:type]) return Clipboard;
-        }
-        [saved addObject:clone];
-    }
+    VoxaPaste *paste = [VoxaPaste snapshot:NSPasteboard.generalPasteboard];
+    if (!paste) return Clipboard;
     if (!stillFocused()) return Changed;
     if (protectedInput()) return Protected;
     NSString *payload=[NSString stringWithUTF8String:text];
@@ -449,7 +394,7 @@ int paste_text(const char *text) {
     }
     if (!sameSelection() || !stillFocused()) return Changed;
     if (protectedInput()) return Protected;
-    if (pb.changeCount != before) return Clipboard;
+    if (!paste.current) return Clipboard;
     if (modifiers_down()) return Busy;
 
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -461,44 +406,24 @@ int paste_text(const char *text) {
         if (up) CFRelease(up);
         return Uncertain;
     }
-    static dispatch_once_t observeQuit;
-    dispatch_once(&observeQuit, ^{
-        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
-            object:nil queue:nil usingBlock:^(NSNotification *note) { [pendingPaste finish]; }];
-    });
-    VoxaPaste *paste=[VoxaPaste new];
-    paste.text=payload;
-    paste.saved=saved;
-    paste.board=pb;
-    NSPasteboardItem *promise=[NSPasteboardItem new];
-    BOOL tracked=[promise setDataProvider:paste forTypes:@[NSPasteboardTypeString]];
-    restoring=true;
-    NSInteger ours=[pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-    paste.token=ours;
-    pendingPaste=paste;
-    BOOL wrote=tracked && [pb writeObjects:@[promise]];
-    if (!wrote && pb.changeCount==ours)
-        wrote=[pb setString:payload forType:NSPasteboardTypeString];
+    BOOL wrote = [paste stageLocal:payload];
     // Pasteboard calls can block. Revalidate before posting the key pair.
     enum Delivery result=Sent;
-    if (!wrote || pb.changeCount!=ours) result=Clipboard;
+    if (!wrote || !paste.current) result=Clipboard;
     else if (!AXIsProcessTrusted()) result=Permission;
     else if (protectedInput()) result=Protected;
     else if (sessionHost && ![sessionHost isEqual:browserHost()]) result=Changed;
     else if (!sameSelection() || !stillFocused()) result=Changed;
     else if (modifiers_down()) result=Busy;
-    else if (pb.changeCount!=ours) result=Clipboard;
+    else if (!paste.current) result=Clipboard;
     if (result==Sent) {
         CGEventSetFlags(down,kCGEventFlagMaskCommand);
         CGEventSetFlags(up,kCGEventFlagMaskCommand);
         CGEventPost(kCGHIDEventTap,down);
         CGEventPost(kCGHIDEventTap,up);
-        paste.armed=YES;
+        [paste arm];
         if (learnAt && !learnAt.rangeValue.length && oldLength>=0 && learnAt.rangeValue.location<=(NSUInteger)oldLength)
             followPaste(payload,learnAt.rangeValue.location,oldLength+payload.length);
-        // Unread, eagerly materialized or unsupported promises still expire.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),
-                       dispatch_get_main_queue(),^{ [paste finish]; });
     } else [paste finish];
     CFRelease(down);
     CFRelease(up);
