@@ -1117,6 +1117,14 @@ fn sample_transcript() -> Option<CString> {
         .then(|| CString::new("The quick brown fox jumps over the lazy dog.").unwrap())
 }
 fn main() -> anyhow::Result<()> {
+    // Handle --version before integration setup or opening any window.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.to_str() == Some("--version"))
+    {
+        println!("voxa {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if integrations::launch()? {
         return Ok(());
     }

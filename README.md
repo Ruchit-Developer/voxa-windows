@@ -228,6 +228,7 @@ This private build has no release feed. Running `VOXA_SIGNING_IDENTITY=- ./build
 
 See the [architecture and crate dependency rules](docs/architecture.md) for the planned split between the desktop app and speech worker. The notes below describe the current macOS app.
 
+- `crates/voxa-speech/src/main.rs` is the separate worker binary stub. It handles `--version`, rejects other invocations cleanly and has no IPC or model runtime yet. The desktop binary handles `--version` before integration setup or GPUI startup.
 - `src/main.rs` owns the GPUI recording indicator, session state and one model worker. The microphone supplies up to 640 samples per frame to a bounded queue. Overflow cancels delivery. Dictation splits after 20 seconds at a 300 ms pause or at 28 seconds during continuous speech. Each audio frame goes to one segment. Only the final transcript grows with the recording. A forced cut can split a word. Meetings continue until stopped.
 - `src/mac.m` bridges the menu, global shortcuts, microphone permissions, 16 kHz mono Audio Queue input and paste. Voxa waits up to 1.5 seconds for modifiers to clear. With automatic paste, dictation and replay use a single Command + V event pair in every app, so browser editors receive a normal paste. It checks the destination app, window and field. Editors that expose only a window have window-level protection. Changed destinations, detected secure inputs and unverifiable targets block delivery. Automatic paste and replay mark both the temporary text and the restored clipboard as local to this Mac. Voxa restores the previous contents 150 ms after AppKit first requests the text, or after four seconds if no read is observed. A newer copy always takes precedence. AppKit cannot identify the reader, so a clipboard manager may trigger early restoration. Explicit Copy and Copy only use normal Universal Clipboard sharing. Apps can ignore paste events, and clipboard managers can retain text.
 - `src/engine.rs` checks the SHA-256 of Parakeet Unified English Q8_0 in Voxa's model directory, then Hex's. If neither matches, it downloads the pinned 731 MB GGUF from Hugging Face into `~/Library/Application Support/Voxa/models`. Speech inference uses transcribe.cpp locally. Audio is never written to disk by the dictation path. The worker converts PCM into a reusable 1,920-sample buffer and flushes the partial batch at the end of each recording.
@@ -258,3 +259,15 @@ For a live check, try a normal dictation and replay in TextEdit, cancel a second
 2. With Copy only off, dictate a distinct test phrase into TextEdit. Paste on the second device during insertion and again after two seconds. The phrase should appear only in TextEdit. Paste on the Mac to confirm the marker returned.
 3. Repeat with Control + Shift + V to replay. Also try copying new text on the Mac immediately after insertion and check that it survives restoration.
 4. Use Voxa’s Copy action, then try another phrase with Copy only enabled. Confirm each intentional copy can be pasted on the second device.
+
+Each executable can be checked independently without starting the other process or opening a window:
+
+```sh
+cargo build --locked -p voxa
+cargo build --locked -p voxa-speech
+target/debug/voxa --version
+target/debug/voxa-speech --version
+python3 tests/executables.py
+```
+
+The worker currently only reports its version and exits nonzero for unsupported invocations; speech IPC is not implemented yet.
