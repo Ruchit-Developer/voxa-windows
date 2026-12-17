@@ -2,7 +2,7 @@
 
 This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
 
-The workspace currently includes `voxa-core` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
+The workspace currently includes `voxa-core`, `voxa-platform` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
 
 ## Runtime flow
 
@@ -54,6 +54,12 @@ Cancel or drop the old task before replacing it. Workers check the cancellation 
 On the core thread, pass dormant services to `lifecycle::Services::start` with dependencies first. A failed start requests cleanup of the partially initialized service and then its dependencies in reverse order. The startup error retains both the original cause and any cleanup failures.
 
 Call `shutdown` off the UI thread. Each service invalidates callbacks and cancels its tasks before returning an optional completion receiver. All waits share one budget. A timeout or disconnection is reported by service index and does not prevent later stop requests. Service stop hooks and destructors must return promptly. Dropping the owner without explicit shutdown still signals services in reverse order without waiting.
+
+### Platform services
+
+The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) defines permission, shortcut, clipboard and system integration contracts. Adapters implement `Platform::probe` on their owning thread, checking the current device and desktop session without prompting. Map unavailable capabilities to actions the user can take. Recheck on use because permissions and device availability can change.
+
+Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
 
 ## Why capture stays in the app
 
