@@ -3,32 +3,64 @@ members = ["crates/voxa-core", "crates/voxa-platform", "crates/voxa-speech"]
 default-members = ["."]
 resolver = "3"
 
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+cc = "1"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+httparse = "1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+raw-window-handle = "0.6"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+transcribe-cpp = { version = "0.6", default-features = false }
+voxa-core = { path = "crates/voxa-core" }
+
 [package]
 name = "voxa"
 version = "0.1.0"
 edition = "2024"
 
+# The desktop binary imports transcribe_cpp directly. Require an inference
+# feature so Cargo skips this target instead of failing on unresolved imports.
+[[bin]]
+name = "voxa"
+path = "src/main.rs"
+required-features = ["inference"]
+
+[features]
+# Keep the legacy default: Metal acceleration on macOS when upstream supports it.
+default = ["inference-metal"]
+# Enable the optional inference dependency without choosing an accelerator.
+inference = ["dep:transcribe-cpp"]
+# CPU-only inference. Upstream always builds its CPU path; no accelerator feature.
+inference-cpu = ["inference"]
+# Legacy default backend. Upstream enables its Metal kernels through this feature.
+inference-metal = ["inference", "transcribe-cpp/metal"]
+
 [dependencies]
-anyhow = "1"
-httparse = "1"
-regex = "1"
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-async-channel = "2"
-sha2 = "0.10"
-voxa-core = { path = "crates/voxa-core" }
+anyhow = { workspace = true }
+httparse = { workspace = true }
+regex = { workspace = true }
+icu_normalizer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-channel = { workspace = true }
+sha2 = { workspace = true }
+voxa-core = { workspace = true }
 
 # The root package is the legacy macOS desktop. Keep its window-system and
 # native inference dependencies out of non-macOS target builds so shared
 # crates can be checked on Linux and Windows without Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
-raw-window-handle = "0.6"
-transcribe-cpp = "0.6"
+gpui = { workspace = true }
+raw-window-handle = { workspace = true }
+transcribe-cpp = { workspace = true, optional = true }
 
 [build-dependencies]
-cc = "1"
+cc = { workspace = true }
 
 [profile.dev]
 debug = 0
