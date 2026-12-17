@@ -49,6 +49,12 @@ Keep the `Task` returned by `task::background_task` with the core owner. Submit 
 
 Cancel or drop the old task before replacing it. Workers check the cancellation token between bounded steps. Only the owner calls `try_apply` to consume a result, validate session events and publish state. Cancellation discards queued results immediately. Running native calls may continue until they return.
 
+### Service lifecycle
+
+On the core thread, pass dormant services to `lifecycle::Services::start` with dependencies first. A failed start requests cleanup of the partially initialized service and then its dependencies in reverse order. The startup error retains both the original cause and any cleanup failures.
+
+Call `shutdown` off the UI thread. Each service invalidates callbacks and cancels its tasks before returning an optional completion receiver. All waits share one budget. A timeout or disconnection is reported by service index and does not prevent later stop requests. Service stop hooks and destructors must return promptly. Dropping the owner without explicit shutdown still signals services in reverse order without waiting.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
