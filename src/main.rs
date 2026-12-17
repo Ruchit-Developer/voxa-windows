@@ -19,6 +19,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use voxa_core::Frame;
 
 unsafe extern "C" {
     fn meeting_file() -> *mut c_char;
@@ -106,10 +107,6 @@ extern "C" fn voxa_event(code: i32) {
     send(Event::Key(code))
 }
 
-struct Frame {
-    data: [i16; 640],
-    len: usize,
-}
 struct Sink {
     tx: SyncSender<Frame>,
     peak: AtomicU32,
