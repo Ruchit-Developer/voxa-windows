@@ -114,6 +114,8 @@ pub enum StateError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppState {
     last_session_id: u64,
+    pub(crate) live_transcription: bool,
+    pub(crate) idle_unload_minutes: Option<u16>,
     recording: RecordingState,
     worker: WorkerReadiness,
     model: ModelSelection,
@@ -124,6 +126,8 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             last_session_id: 0,
+            live_transcription: false,
+            idle_unload_minutes: None,
             recording: RecordingState::Idle,
             worker: WorkerReadiness::NotStarted,
             model: ModelSelection::default(),
