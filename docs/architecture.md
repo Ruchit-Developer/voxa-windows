@@ -1,0 +1,64 @@
+# Voxa architecture and crate dependencies
+
+This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
+
+## Runtime flow
+
+Arrows show messages and data. The desktop app owns a dictation from the first shortcut to delivery.
+
+```text
+┌────────────────────────── voxa process ──────────────────────────┐
+│ GPUI ── commands ──► Application core ◄── shortcuts ─┐           │
+│      ◄─ snapshots ──       │                         │           │
+│                            ├── delivery ──► Platform services    │
+│                            │                                     │
+│                            ├── capture ───► Audio service        │
+│                            │                 │ buffered audio    │
+│                            │                 ▼                   │
+│                            └── requests ──► Speech client        │
+│                      ◄── results/errors ─── and supervisor       │
+└─────────────────────────────────────────────┬─────▲──────────────┘
+                        framed requests + PCM │     │ events
+                                              ▼     │
+┌────────────────────── voxa-speech process ───────────────────────┐
+│ Protocol handler and model runtime · Whisper / Parakeet          │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+- **Inside the app**, typed Rust commands and events connect services. GPUI renders snapshots. The core decides when to capture, cancel, retry and deliver. The CLI, local HTTP API and MCP can invoke the same workflows.
+- **Across processes**, the supervisor starts the child and negotiates a protocol version. Use framed control messages and binary PCM on stdin, framed replies on stdout and redacted diagnostics on stderr. A request ID identifies one attempt within a recording session.
+- **At the OS boundary**, Rust adapters report capabilities for macOS, Windows and Linux. Keep permission handling, shortcut registration, clipboard operations and text insertion behind interfaces the core can exercise with fakes.
+
+## Why capture stays in the app
+
+A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
+
+For example, if the worker dies after the user releases the shortcut, the supervisor can restart it and replay retained audio under a fresh request ID, within a retry limit. Discard stale replies. Only the active session's final result may cause delivery, once, after rechecking the destination. Partial results are for display only.
+
+Cancellation invalidates outstanding requests and clears retry audio. Release retry data after success or expiry, independently of any history the user opted to keep. If the audio is unavailable, report the failure. This design does not guarantee recovery after the main app exits.
+
+## Cargo dependency rules
+
+Here `A → B` means A may import B. The table lists allowed direct dependencies between Voxa crates. The binaries wire concrete implementations to interfaces. A runtime reply never requires a reverse Cargo dependency.
+
+| Crate | May depend on |
+| --- | --- |
+| `voxa` (desktop binary) | `voxa-ui`, `voxa-core`, `voxa-audio`, `voxa-speech-client`, `voxa-platform` and the selected OS adapter |
+| `voxa-ui` | `voxa-core` for commands and snapshots |
+| `voxa-core` | `voxa-platform` for platform contracts |
+| `voxa-platform-macos`, `voxa-platform-windows`, `voxa-platform-linux` | `voxa-platform` |
+| `voxa-audio` | `voxa-core`, `voxa-platform` |
+| `voxa-speech-client` | `voxa-core`, `voxa-speech-protocol` |
+| `voxa-speech` (worker binary) | `voxa-speech-protocol`, `voxa-speech-engine` |
+| `voxa-speech-engine` | None. Keep inference backends on the worker side. |
+| `voxa-platform`, `voxa-speech-protocol` | None. Keep platform contracts and wire types independent. |
+
+The core defines the audio and transcription interfaces and the audio chunk type. The desktop binary connects the audio producer to the speech client through a bounded channel. The client translates between core types and wire messages. The worker translates between wire messages and engine types. This keeps GPUI, native SDKs and inference libraries out of the shared contracts.
+
+## Dependency review checklist
+
+- [ ] For each new workspace dependency, identify the importing crate and check the row above. Include optional features and target-specific dependencies. Document the reason for any new boundary.
+- [ ] Reject `voxa-core → voxa-ui`. To display a worker failure, publish a typed error in a core snapshot and let GPUI choose the message. The core should still build without a window system.
+- [ ] Check transitive dependencies too. After the split, run `cargo tree -p voxa -e normal` and `cargo tree -p voxa-speech -e normal` for each affected target. Keep inference libraries out of the desktop tree and GPUI and microphone capture out of the worker tree.
+- [ ] Trace cancellation and worker failure back to the session owner. Verify that neither a late reply nor a retry can cause a second paste.
+- [ ] In the PR, record the checks run, results, and any platforms, devices or models left untested. Distinguish the current single-package baseline from checks that need the new workspace.
