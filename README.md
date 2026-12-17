@@ -68,6 +68,21 @@ In **Settings**, turn on **Save transcripts locally** to keep history. **Include
 
 **Insights** reports average finalization and cleanup times for timed dictations, including those with history off. Finalization measures from stopping capture to receiving the transcript, excluding streaming work already completed while speaking. Cleanup ends before clipboard delivery. Individual times appear in saved entries. Reset statistics also resets timing aggregates.
 
+### Optional migration on macOS
+
+The legacy desktop still uses macOS preferences. To prepare the version 1 storage files for the migration, quit Voxa first. From the checkout with Python 3.9 or later, run one of these commands.
+
+```sh
+python3 tools/migrate.py migrate
+python3 tools/migrate.py rollback
+```
+
+Migration exports the `sh.codework.voxa` domain locally and stops if the domain is empty. Under `~/Library/Application Support/Voxa`, it writes `settings/preferences-v1.plist`, `settings/models-v1.plist` and `history/entries-v1.plist`. Catalog models stay in `models`. An external GGUF keeps its original path. No model files are opened or moved. The history import applies the existing age and count limits. The original domain stays untouched.
+
+The unencrypted `history/legacy-<SHA256>.plist` backup contains the complete exported domain, including any original raw and expired history. Keep these files private. Clearing legacy history does not erase the export, migrated data or backup. Rollback removes the unchanged migrated files, leaving the original domain and backup intact. Delete retained backups yourself only after rollback if you no longer need them.
+
+Only a `committed` version 1 `settings/migration.plist` marks ready data. Repeat the same command after interruption. An unchanged migration is a no-op. Changed source data requires rollback before a fresh import. Modified destination files, corrupt records and damaged backups block automatic replacement. Resolve conflicts manually before retrying. Run `python3 tests/migration.py` to exercise migration with disposable fixtures.
+
 ## Recording and delivery
 
 Open **Recording** (Command + 8) and choose **Test input**. Allow microphone access if prompted and repeat the check. Speak the sample phrase for five seconds. The meter checks for silence, very quiet input and clipping. Only levels are measured. Closing the dashboard or leaving Recording stops the check. Choose a different microphone in Settings. Permission check also shows when Accessibility is missing and links to the current build in Finder.

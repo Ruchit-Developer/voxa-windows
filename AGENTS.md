@@ -51,6 +51,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Platform contracts and capability probes | [voxa-platform](crates/voxa-platform/src/lib.rs), [mock tests](crates/voxa-platform/tests/platform.rs) |
 | Session, audio handoff and UI events | [main.rs](src/main.rs), [indicator.rs](src/indicator.rs), [mac.m](src/mac.m) |
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
+| Opt-in migration of macOS settings, model paths and history | [migrate.py](tools/migrate.py), [fixture tests](tests/migration.py) |
 | Dashboard, settings and shortcuts | [dashboard.h](src/dashboard.h), [preferences.h](src/preferences.h), [shortcuts.h](src/shortcuts.h) |
 | Capture and media restoration | [capture.h](src/capture.h), [media.h](src/media.h), [ducking.h](src/ducking.h) |
 | Temporary clipboard staging and restoration | [pasteboard.h](src/pasteboard.h), [private pasteboard checks](tests/pasteboard.m) |
@@ -95,6 +96,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Recording and inference | `bash tests/dictation.sh` and, after a debug build, `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` |
 | Shortcuts, secure fields, clipboard and replay | `bash tests/delivery.sh` |
 | Playback and volume restoration | `bash tests/media.sh` |
+| Legacy data migration | `python3 tests/migration.py` with disposable fixtures |
 | Dashboard | `bash tests/dashboard.sh` in a macOS desktop session |
 | Import and text processing | `bash tests/import.sh` or `bash tests/tagger.sh` as applicable |
 | Meetings and integrations | `bash tests/meeting.sh` before `python3 tests/integrations.py` |
