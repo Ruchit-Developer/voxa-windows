@@ -1,6 +1,7 @@
 //! Shared, platform-independent contracts for Voxa.
 
 mod command;
+pub mod dispatch;
 mod event;
 mod state;
 
