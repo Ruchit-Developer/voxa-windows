@@ -23,6 +23,13 @@ name = "voxa"
 version = "0.1.0"
 edition = "2024"
 
+# The desktop binary imports transcribe_cpp directly. Require an inference
+# feature so Cargo skips this target instead of failing on unresolved imports.
+[[bin]]
+name = "voxa"
+path = "src/main.rs"
+required-features = ["inference"]
+
 [features]
 # Keep the legacy default: Metal acceleration on macOS when upstream supports it.
 default = ["inference-metal"]
