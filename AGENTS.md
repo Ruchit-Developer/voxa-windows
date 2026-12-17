@@ -53,6 +53,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
 | Dashboard, settings and shortcuts | [dashboard.h](src/dashboard.h), [preferences.h](src/preferences.h), [shortcuts.h](src/shortcuts.h) |
 | Capture and media restoration | [capture.h](src/capture.h), [media.h](src/media.h), [ducking.h](src/ducking.h) |
+| Temporary clipboard staging and restoration | [pasteboard.h](src/pasteboard.h), [private pasteboard checks](tests/pasteboard.m) |
 | Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [Cleanup.swift](src/Cleanup.swift) |
 | Meetings and external clients | [meeting.rs](src/meeting.rs), [meeting_audio.h](src/meeting_audio.h), [integrations.rs](src/integrations.rs) |
 | Native build and app bundle | [Cargo.toml](Cargo.toml), [build.rs](build.rs), [build.sh](build.sh), [Info.plist](Info.plist) |
