@@ -423,6 +423,93 @@ static void intelligenceTests(NSUserDefaults *store) {
     puts("Intelligent dictation checks passed");
 }
 
+static NSArray *speechTerms(NSString *dictionary, NSString *learned) {
+    [prefs() registerDefaults:@{@"dictionary":dictionary,@"learned":learned}];
+    char *value=speech_vocabulary();
+    NSString *text=[NSString stringWithUTF8String:value];
+    free(value);
+    return [text componentsSeparatedByString:@"\n"];
+}
+
+static void vocabularyTests(void) {
+    NSString *max64=[@"" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    NSString *over65=[max64 stringByAppendingString:@"b"];
+    NSMutableString *emoji32=[NSMutableString string];
+    NSMutableString *emoji33=[NSMutableString string];
+    for (int i=0;i<32;i++) [emoji32 appendString:@"😀"];
+    for (int i=0;i<33;i++) [emoji33 appendString:@"😀"];
+    assert(max64.length==64 && over65.length==65 && emoji32.length==64 && emoji33.length==66);
+    NSArray *terms=speechTerms([NSString stringWithFormat:
+        @"a => %@\nb => %@\nc => %@\nd => %@\ne => Bad\tTerm\nf => Keep",
+        max64,over65,emoji32,emoji33],@"");
+    assert(terms.count==3 && [terms containsObject:max64] && [terms containsObject:emoji32] &&
+        [terms containsObject:@"Keep"] && ![terms containsObject:over65] &&
+        ![terms containsObject:emoji33] && ![terms containsObject:@"Bad\tTerm"]);
+
+    terms=speechTerms(@"a => Shared\nbb => Shared\nccc => FromDict",
+        @"d => Learned\nee => Shared\nfff => Learned");
+    assert(([terms isEqualToArray:@[@"FromDict",@"Shared",@"Learned"]]));
+
+    NSMutableString *many=[NSMutableString string];
+    for (int i=0;i<70;i++) [many appendFormat:@"sample%02d => Term %02d\n",i,i];
+    terms=speechTerms(many,@"extra => Learned overflow");
+    assert(terms.count==64 && [NSSet setWithArray:terms].count==64 &&
+        ![terms containsObject:@"Learned overflow"]);
+    for (NSString *term in terms) assert([term hasPrefix:@"Term "]);
+
+    NSMutableString *filled=[NSMutableString string];
+    for (int i=0;i<63;i++) [filled appendFormat:@"entry%02d => Valid %02d\n",i,i];
+    [filled appendString:@"bad => Control\tTerm\n"];
+    terms=speechTerms(filled,@"fill => Learned term");
+    assert(terms.count==64 && [terms containsObject:@"Learned term"] &&
+        ![terms containsObject:@"Control\tTerm"]);
+    [prefs() registerDefaults:@{@"dictionary":@"",@"learned":@""}];
+    puts("Vocabulary limits, filtering and deduplication checks passed");
+}
+
+static void workflowOrderTests(void) {
+    assert([orderedSteps(@{}) isEqualToArray:defaultSteps()]);
+    assert(([orderedSteps(@{@"steps":@[@"rules",@"unknown",@"rules",@"template"]})
+        isEqualToArray:@[@"rules",@"template",@"apple",@"dictionary",@"style",@"typescript"]]));
+    NSDictionary *off=@{@"scriptEnabled":@NO};
+    assert(!stepEnabled(off,@"typescript") && stepEnabled(off,@"rules"));
+    NSDictionary *blocked=@{@"scriptEnabled":@YES,@"disabledSteps":@[@"typescript",@"style"]};
+    assert(!stepEnabled(blocked,@"typescript") && !stepEnabled(blocked,@"style") &&
+        stepEnabled(blocked,@"rules"));
+    assert(stepEnabled(@{@"scriptEnabled":@YES},@"typescript"));
+
+    NSArray *mute=@[@"apple",@"dictionary",@"style",@"typescript"];
+    NSDictionary *rulesFirst=@{@"base":@(CleanMode),@"steps":@[@"rules",@"template"],
+        @"disabledSteps":mute,@"format":@"blue {text}",@"rules":@"blue => green"};
+    assert([completeOutput(@"blue sky",CleanMode,rulesFirst) isEqual:@"blue green sky"]);
+    NSDictionary *templateFirst=@{@"base":@(CleanMode),@"steps":@[@"template",@"rules"],
+        @"disabledSteps":mute,@"format":@"blue {text}",@"rules":@"blue => green"};
+    assert([completeOutput(@"blue sky",CleanMode,templateFirst) isEqual:@"green green sky"]);
+    NSDictionary *rulesOff=@{@"base":@(CleanMode),@"steps":@[@"rules",@"template"],
+        @"disabledSteps":@[@"rules",@"apple",@"dictionary",@"style",@"typescript"],
+        @"format":@"Tag: {text}",@"rules":@"blue => green"};
+    assert([completeOutput(@"blue sky",CleanMode,rulesOff) isEqual:@"Tag: blue sky"]);
+    NSDictionary *templateOff=@{@"base":@(CleanMode),@"steps":@[@"rules",@"template"],
+        @"disabledSteps":@[@"template",@"apple",@"dictionary",@"style",@"typescript"],
+        @"format":@"Tag: {text}",@"rules":@"blue => green"};
+    assert([completeOutput(@"blue sky",CleanMode,templateOff) isEqual:@"green sky"]);
+    NSDictionary *twice=@{@"base":@(CleanMode),@"steps":@[@"rules",@"rules"],
+        @"disabledSteps":@[@"apple",@"dictionary",@"style",@"template",@"typescript"],
+        @"rules":@"sky => blue sky"};
+    assert([completeOutput(@"sky",CleanMode,twice) isEqual:@"blue sky"]);
+
+    NSDictionary *scriptOff=@{@"base":@(CleanMode),@"steps":@[@"typescript"],
+        @"disabledSteps":@[@"apple",@"dictionary",@"rules",@"style",@"template"],
+        @"scriptEnabled":@NO,@"script":@"function transform(text: string): string { return text }"};
+    NSData *json=[NSJSONSerialization dataWithJSONObject:scriptOff options:0 error:nil];
+    NSString *source=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    int report=0;
+    char *out=run_workflow("sky",source.UTF8String,false,&report);
+    assert(out && !strcmp(out,"sky") && report==WorkflowDone);
+    free(out);
+    puts("Workflow order, toggle and script-gating checks passed");
+}
+
 static void preferencesTests(void) {
     NSInteger line = 0;
     NSArray *rules = parseRules(@"Voxa\nvoice => sound\nvoice app => Voxa\nsound => $1\nc++ => C++",YES,&line);
@@ -488,6 +575,7 @@ static void preferencesTests(void) {
     assert(strstr(terms,"Xochitl") && strstr(terms,"Kubernetes") && !strstr(terms,"zo cheel"));
     free(terms);
     [prefs() registerDefaults:@{@"dictionary":@"",@"learned":@""}];
+    vocabularyTests();
     sessionMode=CleanMode;
     puts("Retention, timing, comparison and multilingual checks passed");
     intelligenceTests(store);
@@ -531,6 +619,7 @@ static void preferencesTests(void) {
     free(prepare_text("private text","en",&stage));
     assert(stage==ApplyRules && !sessionFlow);
     secure=false;
+    workflowOrderTests();
     [prefs() registerDefaults:@{@"appModes":@{},@"workflows":@{}}];
     assert([webHost(@"https://Docs.Example.com:443/path?secret=x",YES) isEqual:@"docs.example.com"]);
     assert([webHost(@"docs.example.com:443/?next=https://other.example/",YES) isEqual:@"docs.example.com"]);
@@ -619,14 +708,15 @@ int main(void) {
         simulatedTime=0;
         board.unsupported=YES;
         assert(paste_text("Fallback")==Sent && [board.value isEqual:@"Fallback"]);
-        assert(restoreAt==4*NSEC_PER_SEC);
+        assert(board.options==NSPasteboardContentsCurrentHostOnly && restoreAt==4*NSEC_PER_SEC);
         void (^stale)(void)=pendingRestore;
-        assert(copy_text("New copy"));
+        assert(copy_text("New copy") && !board.options);
         assert(paste_text("Replay")==Sent);
+        assert(board.options==NSPasteboardContentsCurrentHostOnly);
         stale();
         assert(restoring && [[board.items[0] stringForType:NSPasteboardTypeString] isEqual:@"Replay"]);
         pendingRestore();
-        assert(!restoring);
+        assert(!restoring && board.options==NSPasteboardContentsCurrentHostOnly);
         assert(events==16);
         secure=true;
         assert(paste_text("Sample")==Protected);
