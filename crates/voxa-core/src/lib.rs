@@ -3,6 +3,7 @@
 mod command;
 pub mod dispatch;
 mod event;
+pub mod lifecycle;
 pub mod snapshot;
 mod state;
 
