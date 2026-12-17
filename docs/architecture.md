@@ -37,6 +37,12 @@ Create one `voxa_core::dispatch::command_channel()` per state owner. UI and shor
 
 Run `dispatch_next` on the core thread. It waits for work and passes accepted outcomes and a read-only view of the state to the service router. Hand off slow work to service workers. A rejected command returns a `CommandError` that can be converted to a `Diagnostic`. Dropping the last sender allows the receiver to drain and exit.
 
+### UI snapshots
+
+The state owner publishes a `UiSnapshot` through `snapshot::SnapshotPublisher` after applying commands or accepting service events. A new view awaits `Subscription::changed()` to read the latest projection, then awaits again for changes. Slow views skip intermediate states. Dropping a pending wait unregisters it immediately. Closing the publisher lets views read any final change before the subscription ends.
+
+Snapshots exclude transcript text and audio. They describe current state and cannot serve as a queue for actions such as text delivery.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
