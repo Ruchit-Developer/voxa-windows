@@ -61,10 +61,22 @@ The core defines the audio and transcription interfaces and the audio chunk type
 
 The root `voxa` package is the legacy macOS desktop. Its `build.rs` compiles the Objective-C and Swift bridges and links the macOS SDK frameworks only when Cargo's target OS is macOS. Other targets skip those steps, including cross-compilation to Linux or Windows, so shared crates remain checkable without Xcode.
 
+Workspace crate dependencies and their shared versions live in `[workspace.dependencies]`. Workspace members stay an explicit list so new crates are added deliberately. Packages inherit entries with `workspace = true`; target-specific native dependencies stay in their target tables.
+
+The legacy package exposes optional inference features:
+
+- `inference-metal` is the default and restores the upstream `transcribe-cpp/metal` feature, preserving the existing macOS Metal build.
+- `inference-cpu` enables `transcribe-cpp` without `metal`. Upstream always compiles its CPU path, so there is no upstream CPU feature to forward.
+- `inference` only enables the optional dependency. Building without default features and without `inference-cpu` omits speech inference from the legacy package.
+
+CPU-only inference is a dependency and build path, not a validated runtime mode. It omits Metal kernels and is expected to be slower with higher preview and finalization latency. The legacy desktop, build script and app bundle remain macOS-only; non-macOS builds are limited to shared crates, and Windows/Linux speech runtime behavior is untested.
+
 From the repository root:
 
 - On Linux or Windows: `cargo check --locked -p voxa-core`
 - On macOS: `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` for the app bundle
+- Dependency and feature checks: `python3 tests/dependencies.py`
+- Default and CPU-only graphs on macOS: `cargo tree --locked -p voxa --target aarch64-apple-darwin -e features` and `cargo tree --locked -p voxa --target aarch64-apple-darwin --no-default-features --features inference-cpu -e features`
 
 Cross-compiling the desktop between macOS architectures uses the local macOS SDK. Cross-compiling to another OS does not produce a supported desktop app.
 
