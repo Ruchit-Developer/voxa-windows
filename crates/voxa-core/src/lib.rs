@@ -1,5 +1,11 @@
 //! Shared, platform-independent contracts for Voxa.
 
+mod state;
+
+pub use state::{
+    AppError, AppState, ModelSelection, RecordingState, SessionId, StateError, WorkerReadiness,
+};
+
 /// One mono 16 kHz PCM chunk passed between capture, import and transcription.
 pub struct Frame {
     pub data: [i16; 640],

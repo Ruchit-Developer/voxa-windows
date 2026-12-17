@@ -1,0 +1,315 @@
+//! Platform-independent application state.
+//!
+//! [`AppState`] owns the session lifecycle, worker readiness, model selection
+//! and the most recent typed error. It has no window-system or OS dependencies
+//! and every transition is deterministic so it can be tested without a window.
+
+/// A unique identifier for one recording session.
+///
+/// IDs are allocated only by [`AppState::begin_recording`] and are never
+/// reused within one [`AppState`] owner, even after a session completes, fails
+/// or is cancelled. Separate `AppState` instances allocate independent IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Returns the monotonically increasing numeric value of this ID.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// The recording lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordingState {
+    /// No recording or pending result is active.
+    #[default]
+    Idle,
+    /// Audio capture is active for the given session.
+    Recording { session: SessionId },
+    /// Capture stopped and the final result for the session is pending.
+    Finalizing { session: SessionId },
+}
+
+impl RecordingState {
+    /// Returns the session associated with this state, if any.
+    pub const fn session(self) -> Option<SessionId> {
+        match self {
+            Self::Idle => None,
+            Self::Recording { session } | Self::Finalizing { session } => Some(session),
+        }
+    }
+}
+
+/// Readiness of the speech worker independent of the UI.
+///
+/// Readiness transitions carry no request or attempt token. A speech
+/// supervisor must correlate callbacks with the current worker start and model
+/// selection before applying them to [`AppState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerReadiness {
+    /// The worker has not been started yet.
+    #[default]
+    NotStarted,
+    /// The worker is starting or loading the selected model.
+    Starting,
+    /// The worker is ready to accept requests.
+    Ready,
+    /// The worker failed or stopped and must be started again.
+    Unavailable,
+}
+
+/// The speech model selected for the next session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ModelSelection {
+    /// Default English streaming model.
+    #[default]
+    ParakeetUnifiedEnglish,
+    /// Multilingual batch model.
+    WhisperBase,
+    /// Larger multilingual batch model.
+    WhisperSmall,
+    /// User-provided external model.
+    Custom,
+}
+
+/// Typed errors published in application state.
+///
+/// Variants intentionally carry no free-form text, audio, transcript or user
+/// content so state snapshots remain safe to log or display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppError {
+    WorkerUnavailable,
+    ModelUnavailable,
+    CaptureFailed,
+    TranscriptionFailed,
+    DeliveryBlocked,
+}
+
+/// A rejected state transition. Rejections never mutate [`AppState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    /// A session-scoped change referenced a different or already finished session.
+    StaleSession {
+        active: Option<SessionId>,
+        received: SessionId,
+    },
+    /// The referenced session was active but in the wrong phase for this change.
+    InvalidTransition {
+        session: SessionId,
+        state: RecordingState,
+    },
+    /// A new session or model change was requested while a session was active.
+    SessionActive { active: SessionId },
+    /// The worker readiness change is not allowed from its current state.
+    InvalidWorkerTransition {
+        from: WorkerReadiness,
+        to: WorkerReadiness,
+    },
+    /// The monotonic session counter cannot allocate another ID.
+    SessionIdsExhausted,
+}
+
+/// Centralized application state without any GPUI or platform dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppState {
+    last_session_id: u64,
+    recording: RecordingState,
+    worker: WorkerReadiness,
+    model: ModelSelection,
+    error: Option<AppError>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            last_session_id: 0,
+            recording: RecordingState::Idle,
+            worker: WorkerReadiness::NotStarted,
+            model: ModelSelection::default(),
+            error: None,
+        }
+    }
+}
+
+impl AppState {
+    /// Returns the current recording lifecycle state.
+    pub const fn recording(&self) -> RecordingState {
+        self.recording
+    }
+
+    /// Returns the active session ID, if any.
+    pub const fn active_session(&self) -> Option<SessionId> {
+        self.recording.session()
+    }
+
+    /// Returns the current worker readiness.
+    pub const fn worker_readiness(&self) -> WorkerReadiness {
+        self.worker
+    }
+
+    /// Returns the selected speech model.
+    pub const fn selected_model(&self) -> ModelSelection {
+        self.model
+    }
+
+    /// Returns the most recently reported error, if any.
+    pub const fn error(&self) -> Option<AppError> {
+        self.error
+    }
+
+    /// Starts a new recording session and returns its never-before-used ID.
+    pub fn begin_recording(&mut self) -> Result<SessionId, StateError> {
+        if let Some(active) = self.active_session() {
+            return Err(StateError::SessionActive { active });
+        }
+        let next = self
+            .last_session_id
+            .checked_add(1)
+            .ok_or(StateError::SessionIdsExhausted)?;
+        self.last_session_id = next;
+        let session = SessionId(next);
+        self.recording = RecordingState::Recording { session };
+        self.error = None;
+        Ok(session)
+    }
+
+    /// Marks the active recording as stopped and awaiting its final result.
+    pub fn stop_recording(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_active(session)?;
+        if !matches!(self.recording, RecordingState::Recording { .. }) {
+            return Err(StateError::InvalidTransition {
+                session,
+                state: self.recording,
+            });
+        }
+        self.recording = RecordingState::Finalizing { session };
+        Ok(())
+    }
+
+    /// Completes the finalizing session and returns to idle.
+    pub fn complete_recording(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_active(session)?;
+        if !matches!(self.recording, RecordingState::Finalizing { .. }) {
+            return Err(StateError::InvalidTransition {
+                session,
+                state: self.recording,
+            });
+        }
+        self.recording = RecordingState::Idle;
+        self.error = None;
+        Ok(())
+    }
+
+    /// Cancels an active recording or finalization and returns to idle.
+    pub fn cancel_recording(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_active(session)?;
+        self.recording = RecordingState::Idle;
+        self.error = None;
+        Ok(())
+    }
+
+    /// Fails an active recording or finalization and records a typed error.
+    pub fn fail_recording(
+        &mut self,
+        session: SessionId,
+        error: AppError,
+    ) -> Result<(), StateError> {
+        self.require_active(session)?;
+        self.recording = RecordingState::Idle;
+        self.error = Some(error);
+        Ok(())
+    }
+
+    /// Selects the speech model for future sessions.
+    ///
+    /// Changing the model resets worker readiness because the worker must load
+    /// the new model. Selecting the already selected model is idempotent.
+    pub fn select_model(&mut self, model: ModelSelection) -> Result<(), StateError> {
+        if let Some(active) = self.active_session() {
+            return Err(StateError::SessionActive { active });
+        }
+        if self.model != model {
+            self.model = model;
+            self.worker = WorkerReadiness::NotStarted;
+            self.error = None;
+        }
+        Ok(())
+    }
+
+    /// Transitions the worker to [`WorkerReadiness::Starting`].
+    pub fn worker_starting(&mut self) -> Result<(), StateError> {
+        if !matches!(
+            self.worker,
+            WorkerReadiness::NotStarted | WorkerReadiness::Unavailable
+        ) {
+            return Err(StateError::InvalidWorkerTransition {
+                from: self.worker,
+                to: WorkerReadiness::Starting,
+            });
+        }
+        self.worker = WorkerReadiness::Starting;
+        self.error = None;
+        Ok(())
+    }
+
+    /// Transitions the worker from starting to [`WorkerReadiness::Ready`].
+    pub fn worker_ready(&mut self) -> Result<(), StateError> {
+        if self.worker != WorkerReadiness::Starting {
+            return Err(StateError::InvalidWorkerTransition {
+                from: self.worker,
+                to: WorkerReadiness::Ready,
+            });
+        }
+        self.worker = WorkerReadiness::Ready;
+        self.error = None;
+        Ok(())
+    }
+
+    /// Marks a starting or ready worker as unavailable and records the error.
+    pub fn worker_unavailable(&mut self) -> Result<(), StateError> {
+        if !matches!(
+            self.worker,
+            WorkerReadiness::Starting | WorkerReadiness::Ready
+        ) {
+            return Err(StateError::InvalidWorkerTransition {
+                from: self.worker,
+                to: WorkerReadiness::Unavailable,
+            });
+        }
+        self.worker = WorkerReadiness::Unavailable;
+        self.error = Some(AppError::WorkerUnavailable);
+        Ok(())
+    }
+
+    /// Clears the most recent error without changing other state.
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    fn require_active(&self, received: SessionId) -> Result<(), StateError> {
+        match self.active_session() {
+            Some(active) if active == received => Ok(()),
+            active => Err(StateError::StaleSession { active, received }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_do_not_wrap_or_reset() {
+        let mut state = AppState {
+            last_session_id: u64::MAX,
+            ..AppState::default()
+        };
+        assert_eq!(
+            state.begin_recording(),
+            Err(StateError::SessionIdsExhausted)
+        );
+        assert_eq!(state.recording(), RecordingState::Idle);
+        assert_eq!(state.active_session(), None);
+    }
+}
