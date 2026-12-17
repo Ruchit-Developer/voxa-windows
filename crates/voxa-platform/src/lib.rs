@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod permissions;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     Microphone,

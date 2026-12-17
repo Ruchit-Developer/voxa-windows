@@ -61,6 +61,10 @@ The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) define
 
 Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
 
+### Permission management
+
+Keep one `permissions::PermissionManager` per desktop session. Call `check` before capture or insertion and after returning from settings. Only `Access::Granted` permits proceeding to the next safety check. The manager tracks microphone and insertion independently and reports loss of a previous grant. Use `request` only from an explicit user action. A successful request is followed by a fresh authorization query. Further clicks cannot reopen an unresolved prompt. The adapter supplies the active desktop for remediation, including X11 or Wayland on Linux.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
