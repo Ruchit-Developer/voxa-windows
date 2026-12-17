@@ -4,7 +4,8 @@
 //! an untrusted or changed destination never receives automatic text.
 
 use crate::{
-    Authorization, Fallback, Permission, Platform, Restoration, Unavailable, permissions::Desktop,
+    Authorization, Capability, Fallback, Permission, Platform, Restoration, Unavailable,
+    permissions::Desktop,
 };
 
 /// Native delivery facility selected for the current desktop session.
@@ -117,6 +118,9 @@ where
     P: Platform,
     T: TextInsertion,
 {
+    if let Err(reason) = capability(platform) {
+        return InsertionOutcome::Blocked(reason);
+    }
     if let Err(reason) = permission(platform) {
         return InsertionOutcome::Blocked(reason);
     }
@@ -133,8 +137,11 @@ where
     if insertion.modifiers_down() {
         return InsertionOutcome::Blocked(Blocked::ModifiersDown);
     }
-    // The adapter must verify permission and capture/check the destination
-    // together. A prior successful probe never substitutes for this check.
+    // A prior successful probe never substitutes for a fresh check when
+    // staging the temporary clipboard payload.
+    if let Err(reason) = capability(platform) {
+        return InsertionOutcome::Blocked(reason);
+    }
     if let Err(reason) = permission(platform) {
         return InsertionOutcome::Blocked(reason);
     }
@@ -146,7 +153,9 @@ where
         Err(_) => return InsertionOutcome::Blocked(Blocked::ClipboardUnavailable),
     };
     // Pasteboard access can block. Recheck everything before posting once.
-    let blocked = if let Err(reason) = permission(platform) {
+    let blocked = if let Err(reason) = capability(platform) {
+        Some(reason)
+    } else if let Err(reason) = permission(platform) {
         Some(reason)
     } else if insertion.modifiers_down() {
         Some(Blocked::ModifiersDown)
@@ -191,6 +200,17 @@ pub fn finish_insertion<P: Platform>(
     lease: P::Lease,
 ) -> Result<Restoration, Unavailable> {
     platform.restore_if_current(lease)
+}
+
+fn capability(platform: &impl Platform) -> Result<(), Blocked> {
+    match platform.probe(Capability::TextInsertion) {
+        Ok(()) => Ok(()),
+        Err(Unavailable::PermissionRequired(permission)) => Err(Blocked::Permission(permission)),
+        Err(Unavailable::TemporarilyUnavailable | Unavailable::ShortcutInUse) => {
+            Err(Blocked::PlatformUnavailable)
+        }
+        Err(Unavailable::Unsupported) => Err(Blocked::Unsupported),
+    }
 }
 
 fn permission(platform: &impl Platform) -> Result<(), Blocked> {

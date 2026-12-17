@@ -15,11 +15,12 @@ struct Mock {
     generation: u64,
     leased: Option<u64>,
     restore_count: usize,
+    probe_error: Option<Unavailable>,
 }
 
 impl Platform for Mock {
     fn probe(&self, _: Capability) -> Result<(), Unavailable> {
-        Ok(())
+        self.probe_error.map_or(Ok(()), Err)
     }
 }
 impl voxa_platform::Permissions for Mock {
@@ -321,4 +322,30 @@ fn manual_copy_fallback_is_explicit_and_platform_facilities_select_by_desktop() 
         Blocked::Permission(Permission::TextInsertion).fallback(),
         Fallback::ReviewPermission(Permission::TextInsertion)
     );
+}
+
+#[test]
+fn unavailable_capability_blocks_before_staging_or_posting() {
+    for (error, expected) in [
+        (Unavailable::Unsupported, Blocked::Unsupported),
+        (
+            Unavailable::TemporarilyUnavailable,
+            Blocked::PlatformUnavailable,
+        ),
+        (
+            Unavailable::PermissionRequired(Permission::TextInsertion),
+            Blocked::Permission(Permission::TextInsertion),
+        ),
+    ] {
+        let mut platform = Mock {
+            probe_error: Some(error),
+            ..Mock::default()
+        };
+        let mut target = insertion();
+        let outcome = insert_text(&mut platform, &mut target, &"window", "Sample");
+        assert!(matches!(outcome, InsertionOutcome::Blocked(reason) if reason == expected));
+        assert_eq!(target.posts, 0);
+        assert_eq!(platform.generation, 0);
+        assert_eq!(platform.restore_count, 0);
+    }
 }
