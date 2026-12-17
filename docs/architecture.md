@@ -61,6 +61,12 @@ The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) define
 
 Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
 
+### Output transformations and vocabulary
+
+Use [`voxa_core::workflow`](../crates/voxa-core/src/workflow.rs) for portable output processing. Workflows keep configured step order, duplicate and unknown identifiers are normalized, and toggles plus the script enable flag decide which steps run. Manual dictionary and snippet rules follow the existing longest-match, single-pass and case-insensitive semantics. Literal mode keeps manual dictionary rules and skips generated formatting, AI and scripts.
+
+Saved spellings for recognition come from dictionary entries before learned entries, deduplicated, limited to 64 UTF-16 units per term and 64 terms total. Optional AI rewrites validate numeric tokens and preserve the previous text on unavailable, timed-out or invalid output. Trusted script execution receives bounded input and preserves the previous text on failure or timeout. Desktop adapters implement `TransformBackend` and `StyleFormatter`; the legacy macOS app continues to use its existing Objective-C and Swift bridge until the UI migration lands.
+
 ### Permission management
 
 Keep one `permissions::PermissionManager` per desktop session. Call `check` before capture or insertion and after returning from settings. Only `Access::Granted` permits proceeding to the next safety check. The manager tracks microphone and insertion independently and reports loss of a previous grant. Use `request` only from an explicit user action. A successful request is followed by a fresh authorization query. Further clicks cannot reopen an unresolved prompt. The adapter supplies the active desktop for remediation, including X11 or Wayland on Linux.
