@@ -43,6 +43,12 @@ The state owner publishes a `UiSnapshot` through `snapshot::SnapshotPublisher` a
 
 Snapshots exclude transcript text and audio. They describe current state and cannot serve as a queue for actions such as text delivery.
 
+### Background work
+
+Keep the `Task` returned by `task::background_task` with the core owner. Submit its one-shot job to a bounded service executor. The executor schedules work and signals the owner when the job finishes. If submission fails, drop the job so the owner can observe `WorkerStopped`.
+
+Cancel or drop the old task before replacing it. Workers check the cancellation token between bounded steps. Only the owner calls `try_apply` to consume a result, validate session events and publish state. Cancellation discards queued results immediately. Running native calls may continue until they return.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
