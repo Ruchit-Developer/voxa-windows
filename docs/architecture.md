@@ -31,6 +31,12 @@ Arrows show messages and data. The desktop app owns a dictation from the first s
 - **Across processes**, the supervisor starts the child and negotiates a protocol version. Use framed control messages and binary PCM on stdin, framed replies on stdout and redacted diagnostics on stderr. A request ID identifies one attempt within a recording session.
 - **At the OS boundary**, Rust adapters report capabilities for macOS, Windows and Linux. Keep permission handling, shortcut registration, clipboard operations and text insertion behind interfaces the core can exercise with fakes.
 
+### Core command dispatch
+
+Create one `voxa_core::dispatch::command_channel()` per state owner. UI and shortcut producers clone the sender and call `try_send`. Surface a full queue for ordinary commands and handle disconnection as service shutdown. Stop and cancel use independent slots keyed by monotonically increasing session IDs. Pending cancellation takes precedence over stop and invalidates queued starts.
+
+Run `dispatch_next` on the core thread. It waits for work and passes accepted outcomes and a read-only view of the state to the service router. Hand off slow work to service workers. A rejected command returns a `CommandError` that can be converted to a `Diagnostic`. Dropping the last sender allows the receiver to drain and exit.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.
