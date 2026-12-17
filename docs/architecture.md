@@ -65,6 +65,18 @@ Explicit copy and temporary local staging are separate capabilities. Staging req
 
 Keep one `permissions::PermissionManager` per desktop session. Call `check` before capture or insertion and after returning from settings. Only `Access::Granted` permits proceeding to the next safety check. The manager tracks microphone and insertion independently and reports loss of a previous grant. Use `request` only from an explicit user action. A successful request is followed by a fresh authorization query. Further clicks cannot reopen an unresolved prompt. The adapter supplies the active desktop for remediation, including X11 or Wayland on Linux.
 
+### Per-user storage
+
+Use `paths::AppPaths::current()` to resolve directories without filesystem changes. Call `ensure` on a worker for just the directory being used. The resolver trusts per-user environment roots and rejects missing or relative mandatory roots. Callers still handle write failures and must respect history and retention settings.
+
+| Platform | Settings | History | Models | Temporary |
+| --- | --- | --- | --- | --- |
+| macOS | Application Support/Voxa/settings | Application Support/Voxa/history | Application Support/Voxa/models | Caches/Voxa/tmp |
+| Windows | APPDATA/Voxa/settings | LOCALAPPDATA/Voxa/history | LOCALAPPDATA/Voxa/models | LOCALAPPDATA/Voxa/Temp |
+| Linux | XDG_CONFIG_HOME/voxa | XDG_STATE_HOME/voxa/history | XDG_DATA_HOME/voxa/models | XDG_RUNTIME_DIR/voxa/tmp |
+
+macOS paths are relative to the user's Library. Linux uses the [XDG defaults](https://specifications.freedesktop.org/basedir/latest/) for missing or relative overrides and falls back to the per-user cache when the runtime directory is unset. Temporary files must be removed by their owner. The legacy app continues using macOS preferences for settings and history. No data is migrated by resolving paths.
+
 ## Why capture stays in the app
 
 A native inference crash can take down every thread in its process. With a separate worker, the app keeps the microphone, input meter and buffered audio while it restarts the model. This costs a process launch and audio transfer. Keep the microphone callback independent of pipe writes and model speed. Use a bounded queue and surface overflow rather than pasting a truncated transcript.

@@ -129,3 +129,5 @@ pub trait Platform: Permissions + Shortcuts + Clipboard + SystemIntegration {
     /// Explicit copy support alone cannot guarantee safe temporary staging.
     fn probe(&self, capability: Capability) -> Result<(), Unavailable>;
 }
+
+pub mod paths;
