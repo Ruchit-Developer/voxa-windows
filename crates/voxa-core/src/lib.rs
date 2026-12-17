@@ -1,9 +1,11 @@
 //! Shared, platform-independent contracts for Voxa.
 
 mod command;
+mod event;
 mod state;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
+pub use event::{AppEvent, InputChange};
 
 pub use state::{
     AppError, AppState, ModelSelection, RecordingState, SessionId, StateError, WorkerReadiness,
