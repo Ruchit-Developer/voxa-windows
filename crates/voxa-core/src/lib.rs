@@ -9,6 +9,7 @@ mod state;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use event::{AppEvent, InputChange};
+pub use lifecycle::{ApplicationLifecycle, ReopenAction};
 
 pub use state::{
     AppError, AppState, ModelSelection, RecordingState, SessionId, StateError, WorkerReadiness,

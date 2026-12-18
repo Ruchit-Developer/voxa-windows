@@ -18,6 +18,10 @@ Use the app bundle so macOS sees the microphone usage description. The command a
 3. Press Esc during recording to cancel. Control + Shift + V pastes the last completed dictation again. The Voxa menu also has Copy last dictation.
 4. Close the dashboard to keep Voxa running. Use the Voxa status item near the clock or click the Dock icon to return. When Voxa is active, the application menu next to the Apple logo includes Settings (Command + comma) and Quit (Command + Q). The View menu switches between dashboard sections with Command + 1 through 9 and Command + 0.
 
+### GPUI lifecycle prototype on macOS
+
+Run `cargo run --locked -p voxa-gpui-prototype` to open a separate native window. Press Command-W to close it, click its Dock icon to reopen it and press Command-Q to quit. One synthetic child stays alive across window changes and exits on quit. The prototype uses no microphone, models or speech IPC. The default build still launches the dictation app.
+
 ## Daily use
 
 | Shortcut | Action |
@@ -256,6 +260,8 @@ See the [architecture and crate dependency rules](docs/architecture.md) for the 
 - `src/intelligence.h` handles cleanup rules, spelling and selection checks. `src/Cleanup.swift` runs the optional model on the transcription worker and validates the response.
 
 ## Verification
+
+Run `cargo test --locked -p voxa-core -p voxa-gpui-prototype` to check the core lifecycle and prototype child cleanup.
 
 The shared `voxa-core` crate has no native dependencies. On Linux or Windows, run `cargo check --locked -p voxa-core`; the macOS app and bundle still require Xcode and `./build.sh`.
 
