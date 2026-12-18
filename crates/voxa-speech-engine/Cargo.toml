@@ -1,0 +1,10 @@
+[package]
+name = "voxa-speech-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Worker-side speech engine boundary and deterministic mock engine"
+publish = false
+
+[lib]
+name = "voxa_speech_engine"
+path = "src/lib.rs"

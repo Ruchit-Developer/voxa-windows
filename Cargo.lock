@@ -6088,6 +6088,15 @@ dependencies = [
 [[package]]
 name = "voxa-speech"
 version = "0.1.0"
+dependencies = [
+ "voxa-speech-engine",
+ "voxa-speech-protocol",
+ "voxa-speech-transport",
+]
+
+[[package]]
+name = "voxa-speech-engine"
+version = "0.1.0"
 
 [[package]]
 name = "voxa-speech-protocol"
