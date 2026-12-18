@@ -5,7 +5,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <assert.h>
 
-static bool trusted = true, secure, held;
+static bool trusted = true, secure, held, secureInput;
 static CFStringRef focusedField = CFSTR("body"), focusedWindow = CFSTR("draft");
 static pid_t frontPid = 123456;
 static NSString *bundle = @"com.apple.TextEdit";
@@ -66,7 +66,7 @@ static AXError readAttribute(AXUIElementRef element, CFStringRef name, CFTypeRef
 #define AXUIElementCopyParameterizedAttributeValue readParameterized
 #define AXUIElementSetAttributeValue(a,b,c) abort()
 #define AXUIElementIsAttributeSettable(a,b,c) (*(c)=true,kAXErrorSuccess)
-#define IsSecureEventInputEnabled() false
+#define IsSecureEventInputEnabled() secureInput
 #define CGEventSourceFlagsState(a) (held ? kCGEventFlagMaskShift : 0)
 // In-memory pasteboard and event sink. No system clipboard or keyboard output.
 @interface FakeBoard : NSObject
@@ -660,6 +660,173 @@ static void preferencesTests(void) {
     puts("Preferences checks passed");
 }
 
+static void prepareCompatibilityProfile(NSString *identifier, bool hasField, bool hasWindow) {
+    bundle = identifier;
+    frontPid = 424242;
+    focusedWindow = hasWindow ? CFSTR("compat-window") : NULL;
+    focusedField = hasField ? CFSTR("compat-field") : NULL;
+    editor = nil;
+    selected = NULL;
+    offset = 0;
+    browserDocument = nil;
+    secure = false;
+    secureInput = false;
+    held = false;
+    trusted = true;
+    [prefs() registerDefaults:@{
+        @"copyOnly": @NO, @"livePreview": @NO, @"smartSpacing": @YES,
+        @"autoLearn": @NO, @"screenTerms": @NO, @"nearbyText": @NO,
+        @"snippets": @"", @"dictionary": @"", @"learned": @"",
+        @"siteModes": @{}, @"appModes": @{}, @"defaultMode": @0,
+        @"voiceCommands": @NO,
+    }];
+    board = [FakeBoard new];
+    NSPasteboardItem *original = [NSPasteboardItem new];
+    [original setString:@"Old copy" forType:NSPasteboardTypeString];
+    [original setString:@"<b>Old copy</b>" forType:NSPasteboardTypeHTML];
+    board.items = @[original];
+    events = 0;
+    simulatedTime = 0;
+    pendingPaste = nil;
+    pendingRestore = nil;
+    restoring = false;
+}
+
+static void expectCompatibilityDelivery(const char *expected) {
+    assert(events == 2);
+    assert(restoring);
+    void (^deadline)(void) = pendingRestore;
+    simulatedTime = 10 * NSEC_PER_MSEC;
+    assert([[board.items.firstObject stringForType:NSPasteboardTypeString]
+        isEqual:[NSString stringWithUTF8String:expected]]);
+    assert(restoring && restoreAt == simulatedTime + 150 * NSEC_PER_MSEC);
+    void (^restore)(void) = pendingRestore;
+    assert(restore);
+    restore();
+    assert(!restoring && !VoxaPaste.busy);
+    deadline();
+    pendingRestore = nil;
+    assert(!restoring);
+    assert(board.options == NSPasteboardContentsCurrentHostOnly);
+    assert([[board.items.firstObject stringForType:NSPasteboardTypeString] isEqual:@"Old copy"]);
+    assert([[board.items.firstObject stringForType:NSPasteboardTypeHTML] isEqual:@"<b>Old copy</b>"]);
+}
+
+static void compatibilityTests(void) {
+    const char *single = "The quick brown fox jumps over the lazy dog.";
+    const char *multiline = "héllo\n世界\n— Voilà";
+
+    // Native editor: TextEdit exposes a focused field and window, receives one
+    // ordinary paste, blocks focus changes and protects secure text fields.
+    prepareCompatibilityProfile(@"com.apple.TextEdit", true, true);
+    remember();
+    assert(paste_text(single) == Sent);
+    expectCompatibilityDelivery(single);
+    remember();
+    frontPid++;
+    assert(paste_text(single) == Changed);
+    assert(events == 2 && board.value == nil && board.items.count == 1);
+    frontPid--;
+    remember();
+    focusedField = CFSTR("other-field");
+    assert(paste_text(single) == Changed);
+    assert(events == 2);
+    focusedField = CFSTR("compat-field");
+    secure = true;
+    remember();
+    assert(paste_text(single) == Protected);
+    assert(events == 2 && board.items.count == 1 && board.value == nil);
+    [prefs() registerDefaults:@{@"livePreview": @YES}];
+    assert(!preview_allowed());
+    secure = false;
+    assert(preview_allowed());
+
+    // Browser editors: Safari, Chrome and Brave use the focused web field and
+    // window, keep a website-mode host identity and block navigation changes.
+    for (NSString *identifier in @[@"com.apple.Safari", @"com.google.Chrome",
+        @"com.brave.Browser"]) {
+        prepareCompatibilityProfile(identifier, true, true);
+        browserDocument = @"https://docs.example.com/editor";
+        [prefs() registerDefaults:@{@"siteModes": @{@"docs.example.com": @(NotesMode)}}];
+        remember();
+        assert([sessionHost isEqual:@"docs.example.com"] && sessionMode == NotesMode);
+        assert(paste_text(single) == Sent);
+        expectCompatibilityDelivery(single);
+        remember();
+        browserDocument = @"https://other.example.com/editor";
+        assert(paste_text(single) == Changed);
+        assert(events == 2 && board.items.count == 1 && board.value == nil);
+        browserDocument = @"https://docs.example.com/editor";
+        remember();
+        secure = true;
+        assert(paste_text(single) == Protected);
+        assert(events == 2);
+        secure = false;
+    }
+
+    // Electron editors: field-exposing profiles deliver Unicode and multiline
+    // text exactly, detect field changes and protect secure fields; editors
+    // that expose only a window still deliver and detect window/process changes.
+    for (NSString *identifier in @[@"com.microsoft.VSCode", @"com.todesktop.230313mzl4w4u92",
+        @"com.openai.codex", @"com.anthropic.claudefordesktop"]) {
+        prepareCompatibilityProfile(identifier, true, true);
+        remember();
+        assert(paste_text(multiline) == Sent);
+        expectCompatibilityDelivery(multiline);
+        remember();
+        focusedField = CFSTR("other-field");
+        assert(paste_text(multiline) == Changed);
+        assert(events == 2);
+    }
+    prepareCompatibilityProfile(@"com.microsoft.VSCode", false, true);
+    remember();
+    assert(paste_text(multiline) == Sent);
+    expectCompatibilityDelivery(multiline);
+    remember();
+    focusedWindow = CFSTR("other-window");
+    assert(paste_text(multiline) == Changed);
+    assert(events == 2);
+    // A window-only target cannot inspect a field subrole; applications that
+    // enable secure keyboard entry still block before clipboard staging.
+    secureInput = true;
+    remember();
+    assert(paste_text(multiline) == Protected);
+    assert(events == 2);
+    secureInput = false;
+
+    // Terminals: paste text once without appending Return, detect window or
+    // process changes, and fail closed while Secure Keyboard Entry is enabled.
+    for (NSString *identifier in @[@"com.apple.Terminal", @"com.mitchellh.ghostty",
+        @"dev.warp.Warp-Stable"]) {
+        prepareCompatibilityProfile(identifier, true, true);
+        remember();
+        assert(paste_text(multiline) == Sent);
+        expectCompatibilityDelivery(multiline);
+        remember();
+        frontPid++;
+        assert(paste_text(multiline) == Changed);
+        frontPid--;
+        assert(events == 2);
+        remember();
+        secureInput = true;
+        [prefs() registerDefaults:@{@"livePreview": @YES}];
+        assert(!preview_allowed());
+        assert(paste_text(multiline) == Protected);
+        assert(events == 2 && board.value == nil && board.items.count == 1);
+        secureInput = false;
+    }
+
+    // Unavailable destination identity blocks automatic delivery and preserves
+    // the clipboard; explicit manual copy remains available as the fallback.
+    prepareCompatibilityProfile(@"unknown.editor", false, false);
+    remember();
+    assert(paste_text(single) == Changed);
+    assert(events == 0 && board.value == nil && board.items.count == 1);
+    assert(copy_text(single) && board.value &&
+        [board.value isEqual:[NSString stringWithUTF8String:single]] && !board.options);
+    puts("Destination compatibility checks passed");
+}
+
 int main(void) {
     @autoreleasepool {
         shortcutTests();
@@ -797,6 +964,7 @@ int main(void) {
         secure=true;
         assert(paste_text("Blocked")==Protected && [board.value isEqual:@"Copy only"]);
         assert(!preview_allowed());
+        compatibilityTests();
         puts("Delivery checks passed");
     }
 }

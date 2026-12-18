@@ -60,7 +60,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Opt-in macOS GPUI prototype | [window](crates/voxa-gpui-prototype/src/desktop.rs), [navigation and drafts](crates/voxa-gpui-prototype/src/navigation.rs), [core lifecycle](crates/voxa-core/src/lifecycle.rs) |
 | Dashboard, settings and shortcuts | [dashboard.h](src/dashboard.h), [preferences.h](src/preferences.h), [shortcuts.h](src/shortcuts.h) |
 | Capture and media restoration | [capture.h](src/capture.h), [media.h](src/media.h), [ducking.h](src/ducking.h) |
-| Native text insertion and manual copy fallback | [insertion.rs](crates/voxa-platform/src/insertion.rs), [insertion tests](crates/voxa-platform/tests/insertion.rs) |
+| Native text insertion and manual copy fallback | [insertion.rs](crates/voxa-platform/src/insertion.rs), [insertion tests](crates/voxa-platform/tests/insertion.rs), [destination compatibility matrix](docs/dictation-compatibility.md) |
 | Native paste gestures | [Quartz](crates/voxa-platform-macos/src/lib.rs), [SendInput](crates/voxa-platform-windows/src/lib.rs), [XTest and Wayland portal](crates/voxa-platform-linux/src/lib.rs) |
 | Temporary clipboard staging and restoration | [pasteboard.h](src/pasteboard.h), [private pasteboard checks](tests/pasteboard.m) |
 | Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [Cleanup.swift](src/Cleanup.swift) |
@@ -117,6 +117,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Workspace dependencies and inference graphs | `python3 tests/dependencies.py` |
 | Recording and inference | `bash tests/dictation.sh` and, after a debug build, `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` |
 | Shortcuts, secure fields, clipboard and replay | `bash tests/delivery.sh` |
+| Destination application compatibility matrix | `bash tests/delivery.sh` and `cargo test --locked -p voxa-core --test protection --test transcript_workflow --test recovery`; record environments and untested platforms in `docs/dictation-compatibility.md` |
 | Playback and volume restoration | `bash tests/media.sh` |
 | Legacy data migration | `python3 tests/migration.py` with disposable fixtures |
 | Dashboard | `bash tests/dashboard.sh` in a macOS desktop session |
