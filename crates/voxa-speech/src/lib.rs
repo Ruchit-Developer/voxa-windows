@@ -658,7 +658,11 @@ fn engine_error(error: EngineError, model: &ModelSpec) -> TerminalError {
 }
 
 /// Standalone worker CLI usage shown for unsupported invocations.
-pub const USAGE: &str = if cfg!(feature = "whisper") {
+pub const USAGE: &str = if cfg!(all(feature = "parakeet", feature = "whisper")) {
+    "usage: voxa-speech [--version] [--engine whisper|parakeet [--model-dir PATH]]"
+} else if cfg!(feature = "parakeet") {
+    "usage: voxa-speech [--version] [--engine parakeet [--model-dir PATH]]"
+} else if cfg!(feature = "whisper") {
     "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH]]"
 } else {
     "usage: voxa-speech [--version]"
@@ -669,15 +673,30 @@ pub fn serve(input: &mut impl io::Read, output: &mut impl io::Write) -> Result<(
     Worker::new(DefaultEngine::new()).serve(input, output)
 }
 
-/// Local models directory used by the real Whisper engine when `--model-dir`
-/// is not supplied. Reads `VOXA_MODEL_DIR`; returns `None` when it is unset
-/// or empty, in which case built-in models fail as unavailable but explicit
-/// local `CustomGguf` paths still work.
-#[cfg(feature = "whisper")]
+/// Local models directory used by a real native engine when `--model-dir` is
+/// not supplied. Reads `VOXA_MODEL_DIR`; returns `None` when it is unset or
+/// empty, in which case built-in models fail as unavailable but explicit local
+/// `CustomGguf` paths still work.
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
 pub fn default_models_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("VOXA_MODEL_DIR")
         .filter(|dir| !dir.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// Serve local Parakeet streaming inference over one worker connection.
+#[cfg(feature = "parakeet")]
+pub fn serve_parakeet(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+) -> Result<(), WorkerError> {
+    use voxa_speech_engine::ParakeetEngine;
+    let dir = models_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(default_models_dir)
+        .unwrap_or_default();
+    Worker::new(ParakeetEngine::new(dir)).serve(input, output)
 }
 
 #[cfg(feature = "whisper")]

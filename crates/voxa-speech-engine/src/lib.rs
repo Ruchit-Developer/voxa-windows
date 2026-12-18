@@ -21,10 +21,14 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "parakeet")]
+mod parakeet;
 #[cfg(feature = "whisper")]
 mod whisper;
 
-#[cfg(feature = "whisper")]
+#[cfg(feature = "parakeet")]
+pub use parakeet::{PARAKEET_FILE, ParakeetEngine};
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
 pub use transcribe_cpp::CancelToken;
 #[cfg(feature = "whisper")]
 pub use whisper::{WHISPER_BASE_FILE, WHISPER_SMALL_FILE, WhisperEngine};
