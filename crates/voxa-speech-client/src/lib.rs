@@ -35,7 +35,7 @@ use voxa_speech_protocol::{
 use voxa_speech_transport as transport;
 
 mod supervisor;
-pub use supervisor::WorkerSupervisor;
+pub use supervisor::{SupervisorState, SupervisorStatus, WorkerFailureKind, WorkerSupervisor};
 
 /// Maximum number of unexpected events retained for callers to inspect.
 pub const MAX_UNMATCHED_EVENTS: usize = 64;
@@ -298,8 +298,72 @@ struct ConnectionState {
     closed: Option<ClientError>,
 }
 
+#[derive(Default)]
+struct ModelTracking {
+    /// The model the caller most recently asked to load, including its idle
+    /// unload preference, until the worker confirms or rejects that load.
+    pending_loads: HashMap<RequestId, (ModelSpec, Option<u16>)>,
+    latest_load: Option<RequestId>,
+    /// The last model the worker confirmed ready on this connection.
+    ready: Option<(ModelSpec, Option<u16>)>,
+}
+
+impl ModelTracking {
+    fn record_load(
+        &mut self,
+        request_id: RequestId,
+        model: ModelSpec,
+        unload_after_minutes: Option<u16>,
+    ) {
+        self.pending_loads
+            .insert(request_id, (model, unload_after_minutes));
+        self.latest_load = Some(request_id);
+    }
+
+    fn ready(&mut self, request_id: RequestId, model: ModelSpec) {
+        // Ignore a late model_ready for a request this connection no longer
+        // tracks so a stale reply cannot overwrite newer model state.
+        let Some((_, minutes)) = self.pending_loads.remove(&request_id) else {
+            return;
+        };
+        if self.latest_load == Some(request_id) {
+            self.latest_load = None;
+        }
+        self.ready = Some((model, minutes));
+    }
+
+    fn request_failed(&mut self, request_id: RequestId) {
+        self.pending_loads.remove(&request_id);
+        if self.latest_load == Some(request_id) {
+            self.latest_load = None;
+            // A failed replacement releases any previously idle model, so the
+            // worker cannot claim readiness for the wrong model and a later
+            // restart must not restore the old model as if it were ready.
+            self.ready = None;
+        }
+    }
+
+    fn unloaded(&mut self) {
+        self.ready = None;
+    }
+
+    fn loaded_model(&self) -> Option<ModelSpec> {
+        self.ready.as_ref().map(|(model, _)| model.clone())
+    }
+
+    fn restore_target(&self) -> Option<(ModelSpec, Option<u16>)> {
+        if let Some(request_id) = self.latest_load
+            && let Some(target) = self.pending_loads.get(&request_id)
+        {
+            return Some(target.clone());
+        }
+        self.ready.clone()
+    }
+}
+
 struct Shared {
     state: Mutex<ConnectionState>,
+    models: Mutex<ModelTracking>,
     unmatched: Mutex<VecDeque<Event>>,
     unmatched_dropped: AtomicU64,
 }
@@ -311,6 +375,7 @@ impl Shared {
                 pending: HashMap::new(),
                 closed: None,
             }),
+            models: Mutex::new(ModelTracking::default()),
             unmatched: Mutex::new(VecDeque::new()),
             unmatched_dropped: AtomicU64::new(0),
         }
@@ -369,10 +434,36 @@ impl Shared {
         self.state.lock().unwrap().closed.clone()
     }
 
+    fn pending_requests(&self) -> usize {
+        self.state.lock().unwrap().pending.len()
+    }
+
+    fn loaded_model(&self) -> Option<ModelSpec> {
+        self.models.lock().unwrap().loaded_model()
+    }
+
+    fn restore_target(&self) -> Option<(ModelSpec, Option<u16>)> {
+        self.models.lock().unwrap().restore_target()
+    }
+
     fn dispatch(&self, event: Event) -> bool {
         if let Event::WorkerShutdown { reason } = &event {
             self.close(ClientError::WorkerShutdown { reason: *reason });
             return false;
+        }
+        match &event {
+            Event::ModelReady {
+                request_id, model, ..
+            } => self
+                .models
+                .lock()
+                .unwrap()
+                .ready(*request_id, model.clone()),
+            Event::ModelUnloaded { .. } => self.models.lock().unwrap().unloaded(),
+            Event::Error { request_id, .. } => {
+                self.models.lock().unwrap().request_failed(*request_id)
+            }
+            _ => {}
         }
         let Some(id) = event.request_id() else {
             return true;
@@ -560,6 +651,23 @@ impl SpeechClient {
         self.inner.shared.unmatched_dropped.load(Ordering::Relaxed)
     }
 
+    /// The model the worker last confirmed ready on this connection, if any.
+    pub fn loaded_model(&self) -> Option<ModelSpec> {
+        self.inner.shared.loaded_model()
+    }
+
+    /// Number of requests currently awaiting a worker response.
+    pub fn pending_requests(&self) -> usize {
+        self.inner.shared.pending_requests()
+    }
+
+    /// The model and idle-unload preference the supervisor should restore
+    /// after a worker restart. A pending replacement load takes precedence
+    /// over the previously ready model.
+    pub fn restore_target(&self) -> Option<(ModelSpec, Option<u16>)> {
+        self.inner.shared.restore_target()
+    }
+
     fn allocate_id(&self) -> Result<RequestId, ClientError> {
         self.inner.ids.allocate()
     }
@@ -645,12 +753,40 @@ impl SpeechClient {
         model: ModelSpec,
         unload_after_minutes: Option<u16>,
     ) -> Result<Request, ClientError> {
-        self.send_request(self.inner.deadlines.model_load, |request_id| {
-            Command::LoadModel {
-                request_id,
-                model,
-                unload_after_minutes,
+        let id = self.allocate_id()?;
+        let command = Command::LoadModel {
+            request_id: id,
+            model: model.clone(),
+            unload_after_minutes,
+        };
+        command.validate().map_err(ClientError::Protocol)?;
+        // Track the request before writing it so a fast `model_ready` or
+        // failure reply cannot race ahead of this bookkeeping.
+        self.inner
+            .shared
+            .models
+            .lock()
+            .unwrap()
+            .record_load(id, model, unload_after_minutes);
+        let receiver = match self.register(id, None) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.inner.shared.models.lock().unwrap().request_failed(id);
+                return Err(error);
             }
+        };
+        if let Err(error) = self.write_command(&command) {
+            self.inner.shared.abandon(id);
+            self.inner.shared.models.lock().unwrap().request_failed(id);
+            return Err(error);
+        }
+        Ok(Request {
+            request_id: id,
+            receiver,
+            shared: self.inner.shared.clone(),
+            client: self.clone(),
+            deadline: deadline_after(self.inner.deadlines.model_load),
+            finished: AtomicBool::new(false),
         })
     }
 
@@ -892,6 +1028,50 @@ impl Request {
     /// Wait for a terminal response with an explicit deadline.
     pub fn wait_timeout(self, timeout: Duration) -> Result<Event, ClientError> {
         self.wait_until(deadline_after(timeout))
+    }
+
+    /// Wait for a terminal response, abandoning the request and returning
+    /// [`ClientError::Cancelled`] as soon as `stopped` becomes true. Used by
+    /// the supervisor so a stop or manual restart can interrupt a worker that
+    /// hangs while loading or answering a readiness probe.
+    pub(crate) fn wait_timeout_or_stop(
+        self,
+        timeout: Duration,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Event, ClientError> {
+        let deadline = deadline_after(timeout);
+        loop {
+            if stopped() {
+                self.expire();
+                return Err(ClientError::Cancelled {
+                    request_id: self.request_id,
+                });
+            }
+            if self.finished.load(Ordering::Acquire) {
+                return Err(ClientError::RequestFinished);
+            }
+            let Some(remaining) = remaining_until(deadline) else {
+                self.expire();
+                return Err(ClientError::Timeout);
+            };
+            let step = remaining.min(Duration::from_millis(10));
+            match self.receiver.recv_timeout(step) {
+                Ok(Delivery::Event(event)) => {
+                    if event.is_terminal() {
+                        self.finished.store(true, Ordering::Release);
+                        return Ok(event);
+                    }
+                }
+                Ok(Delivery::Error(error)) => {
+                    self.finished.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ClientError::Disconnected);
+                }
+            }
+        }
     }
 
     fn wait_until(self, deadline: Instant) -> Result<Event, ClientError> {

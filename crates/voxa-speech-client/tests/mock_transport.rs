@@ -1146,3 +1146,76 @@ fn client_deadlines_are_configurable_and_timeouts_cancel_the_worker_request() {
         |event| matches!(event, Event::AudioAccepted { request_id, .. } if *request_id == audio_id)
     ));
 }
+
+#[test]
+fn model_tracking_remembers_ready_and_pending_load_targets_across_reconnects() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let load = mock.client.load_model(parakeet(), Some(15)).unwrap();
+    let load_id = load.request_id();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(mock.client.loaded_model(), None);
+    mock.events
+        .send(ReadStep::Event(Event::ModelReady {
+            request_id: load_id,
+            model: parakeet(),
+            audio: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    assert!(matches!(
+        load.wait_timeout(Duration::from_secs(1)).unwrap(),
+        Event::ModelReady { .. }
+    ));
+    assert_eq!(mock.client.loaded_model(), Some(parakeet()));
+
+    // A pending replacement is the restore target until it settles. Its
+    // failure clears readiness so a stale model is not reloaded later.
+    let replacement = mock
+        .client
+        .load_model(ModelSpec::WhisperBase, None)
+        .unwrap();
+    let replacement_id = replacement.request_id();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        mock.client.restore_target().map(|(model, _)| model),
+        Some(ModelSpec::WhisperBase)
+    );
+    mock.events
+        .send(ReadStep::Event(Event::Error {
+            request_id: replacement_id,
+            error: TerminalError::ModelUnavailable,
+        }))
+        .unwrap();
+    assert!(matches!(
+        replacement.wait_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Error { .. }
+    ));
+    assert_eq!(mock.client.loaded_model(), None);
+    assert!(mock.client.restore_target().is_none());
+}
+
+#[test]
+fn pending_requests_counts_active_waits_until_completion_or_abandonment() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(mock.client.pending_requests(), 0);
+    let request = mock.client.ping().unwrap();
+    assert_eq!(mock.client.pending_requests(), 1);
+    let id = request.request_id();
+    mock.events
+        .send(ReadStep::Event(Event::Pong { request_id: id }))
+        .unwrap();
+    assert_eq!(
+        request.wait_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Pong { request_id: id }
+    );
+    assert_eq!(mock.client.pending_requests(), 0);
+
+    // Dropping an active request abandons it so it no longer looks busy.
+    let dropped = mock.client.ping().unwrap();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(mock.client.pending_requests(), 1);
+    drop(dropped);
+    assert_eq!(mock.client.pending_requests(), 0);
+}

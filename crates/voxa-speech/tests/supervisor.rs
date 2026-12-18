@@ -491,3 +491,321 @@ fn hung_handshake_times_out_and_reaps_the_child() {
     let _ = std::fs::remove_file(&pid_file);
     wait_dead(pid);
 }
+
+#[cfg(unix)]
+fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !condition() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+#[cfg(unix)]
+fn kill_worker(pid: u32) {
+    let status = Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+fn crash_restart_supervisor() -> WorkerSupervisor {
+    WorkerSupervisor::new(worker_command())
+        .with_max_restarts(2)
+        .with_restart_backoff(Duration::from_millis(10), Duration::from_millis(20))
+        .with_health_interval(Duration::from_millis(20))
+        .with_health_timeout(Duration::from_millis(200))
+}
+
+#[cfg(unix)]
+#[test]
+fn crashed_idle_worker_restarts_and_restores_ready_model() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = crash_restart_supervisor();
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    let ready = client
+        .load_model(parakeet(), Some(5))
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+    assert_eq!(supervisor.loaded_model(), Some(parakeet()));
+
+    kill_worker(first_pid);
+    wait_dead(first_pid);
+
+    assert!(wait_for(|| {
+        supervisor.is_ready()
+            && supervisor.child_id().is_some_and(|pid| pid != first_pid)
+            && supervisor.loaded_model() == Some(parakeet())
+    }));
+    let status = supervisor.status();
+    assert_eq!(status.state, voxa_speech_client::SupervisorState::Ready);
+    assert_eq!(status.restarts, 1);
+    assert_eq!(status.retry_limit, 2);
+    assert_eq!(
+        status.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::Disconnected)
+    );
+
+    // The replacement worker can transcribe with its restored model without
+    // the application issuing another load request.
+    let replacement = supervisor.client().unwrap();
+    let mut audio = replacement
+        .begin_audio(parakeet(), 81, RecognitionOptions::default())
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    audio.send_audio(&[0; 160]).unwrap();
+    audio.end_audio().unwrap();
+    assert!(matches!(
+        audio.wait_terminal_timeout(LIMIT).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 160 samples"
+    ));
+
+    let pid = supervisor.child_id().unwrap();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(pid);
+}
+
+#[cfg(unix)]
+#[test]
+fn repeated_crashes_stop_at_the_retry_limit_and_manual_recovery_restores_readiness() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = crash_restart_supervisor();
+    supervisor.start().unwrap();
+    let mut pid = supervisor.child_id().unwrap();
+    let ready = supervisor
+        .client()
+        .unwrap()
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+
+    for attempt in 1..=2 {
+        kill_worker(pid);
+        wait_dead(pid);
+        assert!(wait_for(|| {
+            supervisor.is_ready()
+                && supervisor.child_id().is_some_and(|next| next != pid)
+                && supervisor.loaded_model() == Some(parakeet())
+        }));
+        assert_eq!(supervisor.restart_count(), attempt);
+        pid = supervisor.child_id().unwrap();
+    }
+
+    // The next crash exhausts the two-restart budget instead of looping.
+    kill_worker(pid);
+    wait_dead(pid);
+    assert!(wait_for(|| {
+        supervisor.status().state == voxa_speech_client::SupervisorState::Failed
+    }));
+    let failed = supervisor.status();
+    assert_eq!(failed.state, voxa_speech_client::SupervisorState::Failed);
+    assert_eq!(failed.restarts, 2);
+    assert_eq!(failed.retry_limit, 2);
+    assert_eq!(
+        failed.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::Disconnected)
+    );
+    assert!(supervisor.child_id().is_none());
+    assert!(supervisor.client().is_none());
+    assert!(!supervisor.is_ready());
+
+    // A late crash cannot restart the failed supervisor or create a child.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        supervisor.status().state,
+        voxa_speech_client::SupervisorState::Failed
+    );
+    assert!(supervisor.child_id().is_none());
+
+    // Explicit manual recovery resets the budget and restores model readiness.
+    supervisor.recover().unwrap();
+    assert!(supervisor.is_ready());
+    assert_eq!(supervisor.restart_count(), 0);
+    assert_eq!(supervisor.loaded_model(), Some(parakeet()));
+    assert_eq!(
+        supervisor.status().state,
+        voxa_speech_client::SupervisorState::Ready
+    );
+    let recovered_pid = supervisor.child_id().unwrap();
+    let mut audio = supervisor
+        .client()
+        .unwrap()
+        .begin_audio(parakeet(), 82, RecognitionOptions::default())
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    audio.send_audio(&[0; 320]).unwrap();
+    audio.end_audio().unwrap();
+    assert!(matches!(
+        audio.wait_terminal_timeout(LIMIT).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 320 samples"
+    ));
+
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(recovered_pid);
+}
+
+#[test]
+fn startup_failure_with_no_retries_reports_visible_failure_until_manual_start() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(Command::new("/nonexistent/voxa-speech"))
+        .with_max_restarts(1)
+        .with_restart_backoff(Duration::from_millis(5), Duration::from_millis(5));
+    assert_eq!(
+        supervisor.start(),
+        Err(voxa_core::AppError::WorkerUnavailable)
+    );
+    let status = supervisor.status();
+    assert_eq!(status.state, voxa_speech_client::SupervisorState::Failed);
+    assert_eq!(
+        status.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::Launch)
+    );
+    assert_eq!(status.restarts, 0);
+    assert!(supervisor.child_id().is_none());
+    assert!(supervisor.request_stop().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_worker_times_out_restarts_and_restores_model_readiness() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    // Wrapper counts starts so the supervisor can launch, then ignores IPC on
+    // the second start to simulate a worker that stops answering pings.
+    let count_file = std::env::temp_dir().join(format!(
+        "voxa-supervisor-hung-count-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&count_file);
+    let real_worker = env!("CARGO_BIN_EXE_voxa-speech");
+    let script = format!(
+        "count=0; [ -f \"$VOXA_SUPERVISOR_COUNT_FILE\" ] && count=$(cat \"$VOXA_SUPERVISOR_COUNT_FILE\"); \
+         count=$((count+1)); echo $count > \"$VOXA_SUPERVISOR_COUNT_FILE\"; \
+         if [ \"$count\" -eq 2 ]; then exec /bin/sleep 30; fi; exec \"{real_worker}\""
+    );
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", &script])
+        .env("VOXA_SUPERVISOR_COUNT_FILE", &count_file);
+    let mut supervisor = WorkerSupervisor::new(command)
+        .with_max_restarts(2)
+        .with_restart_backoff(Duration::from_millis(10), Duration::from_millis(20))
+        .with_health_interval(Duration::from_millis(20))
+        .with_health_timeout(Duration::from_millis(100))
+        .with_ready_timeout(Duration::from_secs(1));
+
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    let ready = supervisor
+        .client()
+        .unwrap()
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+
+    kill_worker(first_pid);
+    wait_dead(first_pid);
+
+    // Second start hangs without serving the protocol, so readiness times out
+    // and the supervisor retries again to reach the real worker.
+    assert!(wait_for(|| {
+        supervisor.is_ready()
+            && supervisor.child_id().is_some_and(|next| next != first_pid)
+            && supervisor.loaded_model() == Some(parakeet())
+    }));
+    let status = supervisor.status();
+    assert_eq!(status.state, voxa_speech_client::SupervisorState::Ready);
+    assert_eq!(status.restarts, 2);
+    assert_eq!(
+        status.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::Handshake)
+    );
+    let final_pid = supervisor.child_id().unwrap();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(final_pid);
+    let _ = std::fs::remove_file(&count_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn unresponsive_worker_is_detected_by_health_ping_timeout() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let count_file = std::env::temp_dir().join(format!(
+        "voxa-supervisor-health-count-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&count_file);
+    let real_worker = env!("CARGO_BIN_EXE_voxa-speech");
+    // The first worker runs normally. After the model loads, a helper replaces
+    // its stdout with a blocking read that never answers another ping.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            &format!(
+                "count=0; [ -f \"$VOXA_SUPERVISOR_COUNT_FILE\" ] && count=$(cat \"$VOXA_SUPERVISOR_COUNT_FILE\"); \
+                 count=$((count+1)); echo $count > \"$VOXA_SUPERVISOR_COUNT_FILE\"; exec \"{real_worker}\""
+            ),
+        ])
+        .env("VOXA_SUPERVISOR_COUNT_FILE", &count_file);
+    let mut supervisor = WorkerSupervisor::new(command)
+        .with_max_restarts(1)
+        .with_restart_backoff(Duration::from_millis(10), Duration::from_millis(20))
+        .with_health_interval(Duration::from_millis(30))
+        .with_health_timeout(Duration::from_millis(150));
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    assert!(wait_for(|| {
+        supervisor.status().state == voxa_speech_client::SupervisorState::Ready
+    }));
+
+    // Freeze the worker process so it cannot answer health pings.
+    let status = Command::new("/bin/kill")
+        .args(["-STOP", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    assert!(wait_for(|| {
+        supervisor.is_ready() && supervisor.child_id().is_some_and(|next| next != first_pid)
+    }));
+    let status = supervisor.status();
+    assert_eq!(status.restarts, 1);
+    assert_eq!(
+        status.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::TimedOut)
+    );
+    wait_dead(first_pid);
+    let next_pid = supervisor.child_id().unwrap();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(next_pid);
+    let _ = std::fs::remove_file(&count_file);
+}
