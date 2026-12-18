@@ -31,6 +31,9 @@ use voxa_speech_protocol::{
 };
 use voxa_speech_transport as transport;
 
+mod supervisor;
+pub use supervisor::WorkerSupervisor;
+
 /// Maximum number of unexpected events retained for callers to inspect.
 pub const MAX_UNMATCHED_EVENTS: usize = 64;
 
@@ -310,7 +313,7 @@ impl Shared {
 }
 
 struct ClientHandle {
-    writer: Mutex<Box<dyn CommandWriter>>,
+    writer: Mutex<Option<Box<dyn CommandWriter>>>,
     ids: RequestIdSource,
     shared: Arc<Shared>,
 }
@@ -368,7 +371,7 @@ impl SpeechClient {
 
         Ok(Self {
             inner: Arc::new(ClientHandle {
-                writer: Mutex::new(Box::new(writer)),
+                writer: Mutex::new(Some(Box::new(writer))),
                 ids,
                 shared,
             }),
@@ -377,6 +380,13 @@ impl SpeechClient {
 
     pub fn request_id_source(&self) -> RequestIdSource {
         self.inner.ids.clone()
+    }
+
+    /// Close the connection and drop the writer pipe. The worker observes
+    /// EOF on its input and exits; every pending request fails with
+    /// `ClientError::Disconnected`. Calling close more than once is harmless.
+    pub fn close(&self) {
+        self.close_connection(ClientError::Disconnected);
     }
 
     /// Return true after the connection has failed or closed.
@@ -416,7 +426,10 @@ impl SpeechClient {
     fn write_command(&self, command: &Command) -> Result<(), ClientError> {
         let result = {
             let mut writer = self.inner.writer.lock().unwrap();
-            writer.write_command(command)
+            match writer.as_mut() {
+                Some(writer) => writer.write_command(command),
+                None => Err(TransportError::Disconnected),
+            }
         };
         result.map_err(|error| self.fail_write(error))
     }
@@ -429,15 +442,29 @@ impl SpeechClient {
     ) -> Result<(), ClientError> {
         let result = {
             let mut writer = self.inner.writer.lock().unwrap();
-            writer.write_audio(request_id, sequence, samples)
+            match writer.as_mut() {
+                Some(writer) => writer.write_audio(request_id, sequence, samples),
+                None => Err(TransportError::Disconnected),
+            }
         };
         result.map_err(|error| self.fail_write(error))
     }
 
     fn fail_write(&self, error: TransportError) -> ClientError {
         let error = map_transport_error(error);
-        self.inner.shared.close(error.clone());
+        self.close_connection(error.clone());
         error
+    }
+
+    fn close_connection(&self, error: ClientError) {
+        let writer = {
+            let mut writer = self.inner.writer.lock().unwrap();
+            writer.take()
+        };
+        // Drop outside the lock so a pipe close never blocks other callers
+        // waiting to observe the closed connection.
+        drop(writer);
+        self.inner.shared.close(error);
     }
 
     fn send_request(

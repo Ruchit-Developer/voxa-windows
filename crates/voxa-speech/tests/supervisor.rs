@@ -1,0 +1,387 @@
+//! Exercise the supervisor against the real standalone worker executable.
+//! The worker uses its deterministic mock engine, so no microphone, model
+//! files or network are involved.
+
+use std::{
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+use voxa_core::{
+    ApplicationLifecycle, ReopenAction,
+    lifecycle::{Service, Services},
+};
+use voxa_speech_client::WorkerSupervisor;
+use voxa_speech_protocol::{Event, ModelSpec, RecognitionOptions};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn worker_command() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_voxa-speech"))
+}
+
+fn parakeet() -> ModelSpec {
+    ModelSpec::ParakeetUnifiedEnglish
+}
+
+fn timeout() -> ! {
+    eprintln!("supervisor integration test timed out");
+    std::process::exit(2);
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn wait_dead(pid: u32) {
+    let deadline = std::time::Instant::now() + LIMIT;
+    while alive(pid) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(pid), "child {pid} was not reaped");
+}
+
+#[test]
+fn supervisor_spawns_one_child_confirms_readiness_and_stops_cleanly() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let supervisor = WorkerSupervisor::new(worker_command());
+    let services = Services::start(vec![Box::new(supervisor)], LIMIT).unwrap();
+    let mut lifecycle = ApplicationLifecycle::new(services);
+    assert_eq!(lifecycle.reopen_window(), ReopenAction::FocusExisting);
+    // Closing and reopening a window keeps the service stack alive.
+    lifecycle.close_window();
+    assert_eq!(lifecycle.reopen_window(), ReopenAction::CreateWindow);
+    let pending = lifecycle.begin_quit().unwrap();
+    assert!(lifecycle.begin_quit().is_none());
+    assert_eq!(lifecycle.reopen_window(), ReopenAction::Ignore);
+    assert!(pending.wait(LIMIT).is_empty());
+}
+
+#[test]
+fn failed_launch_leaves_nothing_to_stop() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(Command::new(""));
+    assert_eq!(
+        supervisor.start(),
+        Err(voxa_core::AppError::WorkerUnavailable)
+    );
+    assert!(supervisor.request_stop().is_none());
+    assert!(supervisor.child_id().is_none());
+}
+
+#[test]
+fn missing_worker_binary_and_non_worker_program_fail_readiness() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut missing = WorkerSupervisor::new(Command::new("/nonexistent/voxa-speech"));
+    assert_eq!(missing.start(), Err(voxa_core::AppError::WorkerUnavailable));
+    assert!(missing.request_stop().is_none());
+
+    // A process that exits immediately cannot complete the handshake.
+    let mut exiting = WorkerSupervisor::new(Command::new("/bin/true"));
+    assert_eq!(exiting.start(), Err(voxa_core::AppError::WorkerUnavailable));
+    assert!(exiting.request_stop().is_none());
+    assert!(exiting.child_id().is_none());
+}
+
+#[test]
+fn worker_can_load_and_transcribe_through_supervised_client() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    assert!(supervisor.is_ready());
+    assert!(alive(pid));
+    let client = supervisor.client().unwrap();
+    let ready = client
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+    let mut audio = client
+        .begin_audio(parakeet(), 7, RecognitionOptions::default())
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    audio.send_audio(&[0; 160]).unwrap();
+    audio.end_audio().unwrap();
+    assert!(matches!(
+        audio.wait_terminal_timeout(LIMIT).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 160 samples"
+    ));
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    assert!(!supervisor.is_ready());
+    wait_dead(pid);
+}
+
+#[test]
+fn repeated_start_and_stop_leave_no_orphan_processes() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    let mut pids = Vec::new();
+    for _ in 0..3 {
+        supervisor.start().unwrap();
+        let pid = supervisor.child_id().unwrap();
+        pids.push(pid);
+        // Starting a healthy supervisor again is idempotent.
+        supervisor.start().unwrap();
+        assert_eq!(supervisor.child_id(), Some(pid));
+        let done = supervisor.request_stop().unwrap();
+        assert!(done.recv_timeout(LIMIT).is_ok());
+        wait_dead(pid);
+        assert!(supervisor.child_id().is_none());
+    }
+    assert_eq!(pids.len(), 3);
+    for pid in pids {
+        assert!(!alive(pid));
+    }
+}
+
+#[test]
+fn start_after_stop_reaps_previous_child_and_reuses_id_allocator() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    let first_ids = supervisor.request_ids();
+    let first_id = first_ids.allocate().unwrap();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    supervisor.start().unwrap();
+    let second_pid = supervisor.child_id().unwrap();
+    assert_ne!(first_pid, second_pid);
+    wait_dead(first_pid);
+    let second_id = supervisor.request_ids().allocate().unwrap();
+    assert!(second_id > first_id);
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(second_pid);
+}
+
+#[test]
+fn drop_without_shutdown_still_reaps_the_child() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    assert!(alive(pid));
+    drop(supervisor);
+    wait_dead(pid);
+}
+
+#[test]
+fn stop_during_active_transcription_reaps_worker_without_final() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor =
+        WorkerSupervisor::new(worker_command()).with_shutdown_grace(Duration::from_secs(2));
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    let _ = client
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    let mut audio = client
+        .begin_audio(parakeet(), 1, RecognitionOptions::default())
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    audio.send_audio(&[0; 16]).unwrap();
+    // The audio session still holds a client clone. Stopping must close the
+    // shared writer so the worker sees EOF well before the two-second grace
+    // period instead of waiting for the reaper to kill it.
+    let started = std::time::Instant::now();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(Duration::from_millis(800)).is_ok());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!alive(pid));
+    assert!(supervisor.child_id().is_none());
+    // The supervised client is disconnected; the late session cannot deliver.
+    assert!(supervisor.client().is_none());
+    assert_eq!(
+        audio.wait_terminal_timeout(LIMIT),
+        Err(voxa_speech_client::ClientError::Disconnected)
+    );
+}
+
+#[test]
+fn startup_failure_unwinds_supervisor_through_lifecycle() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let services = Services::start(vec![Box::new(supervisor)], LIMIT).unwrap();
+    let mut lifecycle = ApplicationLifecycle::new(services);
+    lifecycle.close_window();
+    let pending = lifecycle.begin_quit().unwrap();
+    assert!(pending.wait(LIMIT).is_empty());
+    wait_dead(pid);
+}
+
+#[test]
+fn supervisor_recovers_after_worker_crash_on_next_start() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    let pending = supervisor
+        .client()
+        .unwrap()
+        .ping()
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(pending, Event::Pong { .. }));
+    // Kill the child to simulate a crash while the supervisor is idle.
+    let status = Command::new("/bin/kill")
+        .args(["-9", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let deadline = std::time::Instant::now() + LIMIT;
+    while supervisor.is_ready() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!supervisor.is_ready());
+    // Starting again detects the dead child, reaps it and spawns a fresh one.
+    supervisor.start().unwrap();
+    let second_pid = supervisor.child_id().unwrap();
+    assert_ne!(first_pid, second_pid);
+    wait_dead(first_pid);
+    assert!(supervisor.is_ready());
+    let pong = supervisor
+        .client()
+        .unwrap()
+        .ping()
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(pong, Event::Pong { .. }));
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(second_pid);
+    assert!(!supervisor.is_stopping());
+}
+
+#[cfg(unix)]
+fn pid_file_command(script: &str, pid_file: &std::path::Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", script])
+        .env("VOXA_SUPERVISOR_PID_FILE", pid_file);
+    command
+}
+
+#[cfg(unix)]
+fn read_pid(pid_file: &std::path::Path) -> u32 {
+    let deadline = std::time::Instant::now() + LIMIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not write its pid"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_handshake_kills_and_reaps_the_child() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let pid_file = std::env::temp_dir().join(format!(
+        "voxa-supervisor-handshake-{}.pid",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+    // cat echoes the client hello back as if it were a worker hello; decoding
+    // fails, so startup must kill and reap the child before returning.
+    let command = pid_file_command(
+        "echo $$ > \"$VOXA_SUPERVISOR_PID_FILE\"; exec /bin/cat",
+        &pid_file,
+    );
+    let mut supervisor =
+        WorkerSupervisor::new(command).with_ready_timeout(Duration::from_millis(200));
+    assert_eq!(
+        supervisor.start(),
+        Err(voxa_core::AppError::WorkerUnavailable)
+    );
+    assert!(supervisor.request_stop().is_none());
+    assert!(supervisor.child_id().is_none());
+    let pid = read_pid(&pid_file);
+    let _ = std::fs::remove_file(&pid_file);
+    wait_dead(pid);
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_handshake_times_out_and_reaps_the_child() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let pid_file = std::env::temp_dir().join(format!(
+        "voxa-supervisor-timeout-{}.pid",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+    let command = pid_file_command(
+        "echo $$ > \"$VOXA_SUPERVISOR_PID_FILE\"; exec /bin/sleep 30",
+        &pid_file,
+    );
+    let started = std::time::Instant::now();
+    let mut supervisor =
+        WorkerSupervisor::new(command).with_ready_timeout(Duration::from_millis(150));
+    assert_eq!(
+        supervisor.start(),
+        Err(voxa_core::AppError::WorkerUnavailable)
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(supervisor.request_stop().is_none());
+    assert!(supervisor.child_id().is_none());
+    let pid = read_pid(&pid_file);
+    let _ = std::fs::remove_file(&pid_file);
+    wait_dead(pid);
+}

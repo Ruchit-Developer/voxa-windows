@@ -671,3 +671,29 @@ fn cancelling_writes_cancel_for_the_same_request_id() {
         Event::Cancelled { request_id: id }
     );
 }
+
+#[test]
+fn close_drops_shared_writer_and_fails_pending_clones() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    let clone = mock.client.clone();
+    let pending = mock.client.ping().unwrap();
+    let pending_id = pending.request_id();
+    // The ping was written before close; consume it from the mock writer.
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::Ping {
+            request_id: pending_id
+        })
+    );
+    mock.client.close();
+    assert!(mock.client.is_disconnected());
+    assert_eq!(
+        pending.wait_timeout(Duration::from_secs(1)),
+        Err(ClientError::Disconnected)
+    );
+    assert_eq!(clone.ping().err(), Some(ClientError::Disconnected));
+    // Closing is idempotent and no new command reaches the wire.
+    mock.client.close();
+    assert!(mock.wire.recv_timeout(Duration::from_millis(20)).is_err());
+}
