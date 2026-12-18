@@ -5955,6 +5955,9 @@ dependencies = [
 [[package]]
 name = "voxa-core"
 version = "0.1.0"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "voxa-platform"

@@ -65,6 +65,8 @@ Explicit copy and temporary local staging are separate capabilities. Staging req
 
 Use [`voxa_core::workflow`](../crates/voxa-core/src/workflow.rs) for portable output processing. Workflows keep configured step order, duplicate and unknown identifiers are normalized, and toggles plus the script enable flag decide which steps run. Manual dictionary and snippet rules follow the existing longest-match, single-pass and case-insensitive semantics. Literal mode keeps manual dictionary rules and skips generated formatting, AI and scripts.
 
+The core inherits the workspace's pure Rust `regex` dependency to match Unicode word boundaries in `src/preferences.h` and numeric tokens in `src/Cleanup.swift`. Combining marks stay attached to their words. Rewrites must preserve the sequence of signed amounts, Unicode decimal digits, times and percentages. Sentence punctuation may change.
+
 Saved spellings for recognition come from dictionary entries before learned entries, deduplicated, limited to 64 UTF-16 units per term and 64 terms total. Optional AI rewrites validate numeric tokens and preserve the previous text on unavailable, timed-out or invalid output. Trusted script execution receives bounded input and preserves the previous text on failure or timeout. Desktop adapters implement `TransformBackend` and `StyleFormatter`; the legacy macOS app continues to use its existing Objective-C and Swift bridge until the UI migration lands.
 
 ### Native text insertion
