@@ -2,7 +2,7 @@
 //! actions into a bounded command channel and subscribes to latest-value
 //! snapshots; the state owner runs off the UI thread.
 
-use gpui::{Context, Task};
+use gpui::{App, Context, Task};
 use std::sync::{Arc, Weak, mpsc::TrySendError};
 use voxa_core::{
     AppCommand, AppState, CommandError, ModelSelection, SessionId,
@@ -172,12 +172,46 @@ impl AppBridge {
         });
         BridgeSubscription { _task: task }
     }
+
+    /// Subscribe at the application level, for controllers that own windows
+    /// outside any one view. The callback runs on the GPUI foreground thread.
+    pub fn subscribe_app(
+        &self,
+        cx: &App,
+        mut on_update: impl FnMut(&mut App, SnapshotUpdate) + 'static,
+    ) -> BridgeSubscription {
+        let publisher = self.publisher.clone();
+        let task = cx.spawn(async move |cx| {
+            let subscriber = publisher.upgrade().map(|publisher| publisher.subscribe());
+            let Some(mut subscription) = subscriber else {
+                let _ = cx.update(|cx| on_update(cx, SnapshotUpdate::Disconnected));
+                return;
+            };
+            while let Some(snapshot) = subscription.changed().await {
+                if cx
+                    .update(|cx| on_update(cx, SnapshotUpdate::Snapshot(snapshot)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = cx.update(|cx| on_update(cx, SnapshotUpdate::Disconnected));
+        });
+        BridgeSubscription { _task: task }
+    }
 }
 
 /// Keeps one view's snapshot listener alive. Dropping it cancels the
 /// foreground task and unregisters its pending wait.
 pub struct BridgeSubscription {
     _task: Task<()>,
+}
+
+impl BridgeSubscription {
+    /// Keep the foreground listener running for the rest of the app session.
+    pub fn detach(self) {
+        self._task.detach();
+    }
 }
 
 /// Owns [`AppState`] and publishes a snapshot after every applied command.

@@ -20,7 +20,7 @@ Use the app bundle so macOS sees the microphone usage description. The command a
 
 ### GPUI dashboard prototype on macOS
 
-Run `cargo run --locked -p voxa-gpui-prototype` to open a separate native window. Press Command-W to close it, click its Dock icon to reopen it and press Command-Q to quit. One synthetic child stays alive across window changes and exits on quit. The prototype uses no microphone, models or speech IPC; its non-activating overlay window controller is ready for the snapshot bridge but is not driven by recording state yet. The default build still launches the dictation app.
+Run `cargo run --locked -p voxa-gpui-prototype` to open a separate native window. Press Command-W to close it, click its Dock icon to reopen it and press Command-Q to quit. One synthetic child stays alive across window changes and exits on quit. The prototype uses no microphone, models or speech IPC; recording state from the shared core snapshot bridge drives its non-activating overlay indicator. The default build still launches the dictation app.
 
 Click a sidebar entry or use Command-1 through Command-9, Command-0 for Output, Command-J for Meetings or Command-comma for Settings. Recording and Settings have sample switches. Use Tab or Shift-Tab to change focus and Space to toggle. Switching sections retains each draft and restores focus. Closing the window discards the drafts. These controls have no effect on actual preferences or playback. The other sections are navigation previews.
 

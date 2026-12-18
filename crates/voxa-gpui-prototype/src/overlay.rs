@@ -76,6 +76,22 @@ impl OverlayViewState {
     pub fn is_active(&self) -> bool {
         self.phase.is_active()
     }
+
+    /// Project the core recording phase into the indicator state. Preview
+    /// text is supplied separately from the display-only preview stream.
+    pub fn from_snapshot(snapshot: voxa_core::snapshot::UiSnapshot) -> Self {
+        let phase = match snapshot.recording {
+            voxa_core::RecordingState::Idle => IndicatorPhase::Idle,
+            voxa_core::RecordingState::Recording { .. } => IndicatorPhase::Recording,
+            voxa_core::RecordingState::Finalizing { .. } => IndicatorPhase::Finalizing,
+            voxa_core::RecordingState::Inferring { .. }
+            | voxa_core::RecordingState::Delivering { .. } => IndicatorPhase::Processing,
+        };
+        Self {
+            phase,
+            preview: None,
+        }
+    }
 }
 
 pub struct RecordingOverlay {

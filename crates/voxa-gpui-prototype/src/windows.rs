@@ -774,6 +774,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn snapshot_bridge_drives_non_activating_overlay(cx: &mut TestAppContext) {
+        use crate::bridge::{AppOwner, SnapshotUpdate};
+        use std::cell::RefCell as StdRefCell;
+        use std::rc::Rc as StdRc;
+        use voxa_core::AppCommand;
+
+        let (editor, editor_handle) = open_editor(cx);
+        let (mut owner, bridge) = AppOwner::create();
+        let windows = StdRc::new(StdRefCell::new(DesktopWindows::new(
+            OverlayCapabilities::non_activating(),
+        )));
+        let overlay_windows = windows.clone();
+        cx.update(|cx| {
+            let subscription = bridge.subscribe_app(cx, move |cx, update| {
+                let mut windows = overlay_windows.borrow_mut();
+                match update {
+                    SnapshotUpdate::Snapshot(snapshot) => {
+                        windows.sync_from_app(cx, OverlayViewState::from_snapshot(snapshot));
+                    }
+                    SnapshotUpdate::Disconnected => windows.close(cx),
+                }
+            });
+            subscription.detach();
+        });
+
+        bridge.dispatch_command(AppCommand::StartRecording).unwrap();
+        assert!(owner.dispatch_next().unwrap().is_ok());
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = windows.borrow();
+            let overlay = windows
+                .overlay_window()
+                .expect("recording snapshot opened overlay");
+            assert_eq!(
+                overlay_view_state(overlay, cx),
+                OverlayViewState::recording()
+            );
+            assert_eq!(cx.windows().len(), 2);
+        });
+        assert_editor_preserved(cx, editor, editor_handle);
+
+        // Dropping the core owner closes the publisher, which removes the overlay.
+        drop(owner);
+        cx.run_until_parked();
+        cx.update(|_| {
+            let windows = windows.borrow();
+            assert!(windows.overlay_window().is_none());
+            assert_eq!(windows.overlay_state(), &OverlayViewState::idle());
+        });
+        assert_editor_preserved(cx, editor, editor_handle);
+    }
+
+    #[gpui::test]
     fn unsupported_capabilities_fail_closed_without_activating_or_opening(cx: &mut TestAppContext) {
         let (editor, editor_handle) = open_editor(cx);
         let environment = OverlayEnvironment::new(vec![display(

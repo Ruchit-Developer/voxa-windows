@@ -15,8 +15,9 @@ use voxa_core::{
 };
 
 use crate::{
-    bridge::AppBridge,
+    bridge::{AppBridge, SnapshotUpdate},
     navigation::{self, Dashboard},
+    overlay::OverlayViewState,
 };
 
 actions!(voxa, [Quit]);
@@ -126,6 +127,17 @@ pub fn run() -> ExitCode {
             })
         })
         .detach();
+        let overlay_windows = windows.clone();
+        let subscription = bridge.subscribe_app(cx, move |cx, update| {
+            let mut windows = overlay_windows.borrow_mut();
+            match update {
+                SnapshotUpdate::Snapshot(snapshot) => {
+                    windows.sync_from_app(cx, OverlayViewState::from_snapshot(snapshot));
+                }
+                SnapshotUpdate::Disconnected => windows.close(cx),
+            }
+        });
+        subscription.detach();
         open(cx, &bridge, &windows);
     });
     ExitCode::SUCCESS
