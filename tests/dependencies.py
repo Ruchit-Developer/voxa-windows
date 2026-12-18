@@ -390,6 +390,35 @@ assert engine == {"voxa-speech-engine"}, engine
 speech = packages(tree("-p", "voxa-speech", "-e", "normal", "--prefix", "none"))
 assert speech == transport | {"voxa-speech", "voxa-speech-engine"}, speech
 
+# Worker Metal acceleration is compiled directly into the worker graph. It must
+# never pull GPUI renderer or desktop platform libraries into CPU fallback.
+macos = "aarch64-apple-darwin"
+for features in ("parakeet-metal", "whisper-metal"):
+    speech_metal = graph("voxa-speech", macos, "--features", features)
+    assert "transcribe-cpp" in speech_metal, (features, speech_metal)
+    assert "gpui" not in speech_metal, (features, speech_metal)
+    assert not (PLATFORM_LIBRARIES & speech_metal), (
+        f"unexpected libraries for {features}: {sorted(PLATFORM_LIBRARIES & speech_metal)}"
+    )
+speech_metal_features = tree(
+    "-p",
+    "voxa-speech",
+    "--features",
+    "parakeet-metal,whisper-metal",
+    "--target",
+    macos,
+    "-e",
+    "features",
+    "--prefix",
+    "none",
+    "-i",
+    "transcribe-cpp",
+)
+assert has_feature(speech_metal_features, "transcribe-cpp", "metal")
+assert has_feature(speech_metal_features, "voxa-speech-engine", "parakeet-metal")
+assert has_feature(speech_metal_features, "voxa-speech-engine", "whisper-metal")
+assert "gpui" not in speech_metal_features
+
 for crate in ("voxa-platform",):
     output = tree("-p", crate, "-e", "normal", "--prefix", "none")
     assert packages(output) == {crate}, output

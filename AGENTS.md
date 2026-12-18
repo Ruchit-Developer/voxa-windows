@@ -109,7 +109,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Rust logic | `cargo test --locked` and focused regression tests |
 | PCM normalization and resampling | `cargo test --locked -p voxa-audio --test normalize` |
 | Push-to-talk and hands-free triggers | `cargo test --locked -p voxa-core --test triggers` and `cargo test --locked -p voxa-audio --test triggers`; hardware: `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` |
-| Local Parakeet worker inference | `cargo test --locked -p voxa-speech-engine --features parakeet --test parakeet` and `cargo test --locked -p voxa-speech --features parakeet --test parakeet`; verified fixtures: add `-- --ignored --nocapture` |
+| Local Parakeet worker inference | `cargo test --locked -p voxa-speech-engine --features parakeet --test parakeet` and `cargo test --locked -p voxa-speech --features parakeet --test parakeet`; verified fixtures: add `-- --ignored --nocapture`; Metal: use `--features parakeet-metal` and `--features whisper-metal` with the same fixture flags |
 | Model downloads, checksum verification, installation and removal | `cargo test --locked -p voxa-models` |
 | Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |

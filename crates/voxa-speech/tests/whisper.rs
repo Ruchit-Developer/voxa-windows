@@ -17,8 +17,12 @@ use std::{
     io::{BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use voxa_speech::{USAGE, Worker, WorkerError};
 use voxa_speech_engine::{
@@ -231,13 +235,21 @@ struct InteractiveWorker {
 
 impl InteractiveWorker {
     fn spawn(models_dir: &Path) -> Self {
-        let mut child = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
-            .args([
-                "--engine",
-                "whisper",
-                "--model-dir",
-                models_dir.to_str().unwrap(),
-            ])
+        Self::spawn_with_backend(models_dir, None)
+    }
+
+    fn spawn_with_backend(models_dir: &Path, backend: Option<&str>) -> Self {
+        let mut command = Process::new(env!("CARGO_BIN_EXE_voxa-speech"));
+        command.args([
+            "--engine",
+            "whisper",
+            "--model-dir",
+            models_dir.to_str().unwrap(),
+        ]);
+        if let Some(backend) = backend {
+            command.args(["--backend", backend]);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -319,13 +331,12 @@ impl InteractiveWorker {
         });
     }
 
-    fn transcribe_and_expect(
+    fn transcribe_and_measure(
         &mut self,
         request: RequestId,
         model: ModelSpec,
         samples: &[i16],
-        baseline: &str,
-    ) {
+    ) -> (String, u64) {
         let chunks = samples.len().div_ceil(MAX_CHUNK_SAMPLES as usize) as u32;
         self.send(&Command::BeginAudio {
             request_id: request,
@@ -368,7 +379,6 @@ impl InteractiveWorker {
             panic!("expected Final after EndAudio");
         };
         assert_eq!(final_request, request);
-        assert_eq!(text, baseline);
         assert_eq!(final_model, model);
         assert_eq!(language, LanguageHint::new("en").unwrap());
         assert_eq!(duration_ms, samples.len() as u64 * 1000 / 16_000);
@@ -376,6 +386,22 @@ impl InteractiveWorker {
             finalization_ms > 0,
             "finalization should be measured separately"
         );
+        (text, finalization_ms)
+    }
+
+    fn transcribe_and_expect(
+        &mut self,
+        request: RequestId,
+        model: ModelSpec,
+        samples: &[i16],
+        baseline: &str,
+    ) {
+        let (text, _) = self.transcribe_and_measure(request, model, samples);
+        assert_eq!(text, baseline);
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -383,6 +409,47 @@ impl InteractiveWorker {
         let status = self.child.wait().unwrap();
         assert!(status.success(), "worker failed: {status:?}");
         self.stderr.join().unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn resident_kb(pid: u32) -> u64 {
+    let output = Process::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(unix)]
+struct RssMonitor {
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<u64>,
+}
+
+#[cfg(unix)]
+impl RssMonitor {
+    fn start(pid: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = thread::spawn(move || {
+            let mut peak = resident_kb(pid);
+            while !thread_stop.load(Ordering::Acquire) {
+                peak = peak.max(resident_kb(pid));
+                thread::sleep(Duration::from_millis(10));
+            }
+            peak
+        });
+        Self { stop, handle }
+    }
+
+    fn finish(self) -> u64 {
+        self.stop.store(true, Ordering::Release);
+        self.handle.join().unwrap()
     }
 }
 
@@ -755,6 +822,79 @@ fn verified_fixture_supports_cpu_preference_and_unavailable_gpu_fallback() {
         .status()
         .unwrap();
     assert!(status.success(), "CPU fallback child failed: {status:?}");
+}
+
+#[cfg(unix)]
+fn measure_whisper_worker(
+    dir: &Path,
+    backend: Option<&str>,
+    samples: &[i16],
+    baseline: &str,
+) -> (u64, u64, u64) {
+    let mut worker = InteractiveWorker::spawn_with_backend(dir, backend);
+    let monitor = RssMonitor::start(worker.pid());
+    let started = Instant::now();
+    worker.load_ready(id(1), whisper_base());
+    let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // Warm up lazily compiled Metal pipelines before timing the finalization.
+    let (text, _) = worker.transcribe_and_measure(id(2), whisper_base(), samples);
+    assert_eq!(text, baseline);
+    let (text, finalization_ms) = worker.transcribe_and_measure(id(3), whisper_base(), samples);
+    assert_eq!(text, baseline);
+    let peak_rss_kb = monitor.finish();
+    worker.unload(id(4));
+    let stderr = worker.finish();
+    assert!(
+        !stderr
+            .windows(dir.to_str().unwrap().len())
+            .any(|window| window == dir.to_str().unwrap().as_bytes()),
+        "worker diagnostics must not contain the models path"
+    );
+    (load_ms, finalization_ms, peak_rss_kb)
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn metal_fixture_records_latency_memory_and_cpu_fallback() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let dir = TempDir::new("metal-validation");
+    link_or_copy(&model_path, &dir.path().join(WHISPER_BASE_FILE));
+    let metal_expected = cfg!(feature = "whisper-metal")
+        && transcribe_cpp::backend_available(transcribe_cpp::Backend::Metal);
+    let default_baseline = direct_whisper_baseline_with_backend(
+        &model_path,
+        &samples,
+        "en",
+        if metal_expected {
+            transcribe_cpp::Backend::Metal
+        } else {
+            transcribe_cpp::Backend::Cpu
+        },
+    );
+    let (load_ms, finalization_ms, rss_kb) =
+        measure_whisper_worker(dir.path(), None, &samples, &default_baseline);
+    let cpu_baseline = direct_whisper_baseline_with_backend(
+        &model_path,
+        &samples,
+        "en",
+        transcribe_cpp::Backend::Cpu,
+    );
+    let (cpu_load_ms, cpu_finalization_ms, cpu_rss_kb) =
+        measure_whisper_worker(dir.path(), Some("cpu"), &samples, &cpu_baseline);
+    eprintln!(
+        "whisper validation backend={} load_ms={} finalization_ms={} peak_rss_mb={:.1} \
+         cpu_load_ms={} cpu_finalization_ms={} cpu_peak_rss_mb={:.1}",
+        if metal_expected { "metal" } else { "cpu" },
+        load_ms,
+        finalization_ms,
+        rss_kb as f64 / 1024.0,
+        cpu_load_ms,
+        cpu_finalization_ms,
+        cpu_rss_kb as f64 / 1024.0,
+    );
+    assert!(rss_kb > 0 && cpu_rss_kb > 0);
 }
 
 #[test]
