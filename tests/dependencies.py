@@ -114,6 +114,7 @@ manifest = parse_manifest((root / "Cargo.toml").read_text())
 # Keep required members listed explicitly. Future crates must be added by hand,
 # never through a glob that could silently include scratch directories.
 REQUIRED_MEMBERS = {
+    "crates/voxa-audio",
     "crates/voxa-core",
     "crates/voxa-platform",
     "crates/voxa-platform-macos",
@@ -126,6 +127,7 @@ REQUIRED_MEMBERS = {
     "crates/voxa-speech-transport",
 }
 SHARED = {
+    "voxa-audio",
     "voxa-speech-client",
     "voxa-speech-engine",
     "voxa-speech-protocol",
@@ -146,7 +148,7 @@ SHARED = {
     "voxa-platform",
     "voxa-platform-macos",
 }
-ROOT_DEPS = SHARED - {"voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-audio", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
 MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
@@ -329,6 +331,17 @@ core = tree("-p", "voxa-core", "-e", "normal", "--prefix", "none")
 assert packages(core) == {
     "voxa-core", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr"
 }, core
+audio = packages(tree("-p", "voxa-audio", "-e", "normal", "--prefix", "none"))
+assert audio == {
+    "voxa-audio",
+    "voxa-core",
+    "voxa-platform",
+    "regex",
+    "regex-automata",
+    "regex-syntax",
+    "aho-corasick",
+    "memchr",
+}, audio
 
 protocol = packages(tree("-p", "voxa-speech-protocol", "-e", "normal", "--prefix", "none"))
 transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--prefix", "none"))

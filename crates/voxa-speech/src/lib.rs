@@ -10,7 +10,8 @@
 
 use std::{collections::HashSet, fmt, io};
 use voxa_speech_engine::{
-    EngineError, EngineModel, MockEngine, SpeechEngine, TranscriptionRequest,
+    EngineError, EngineModel, LanguageHint as EngineLanguageHint, MockEngine, SpeechEngine,
+    TranscriptionRequest,
 };
 use voxa_speech_protocol::{
     AudioFormat, Command, Event, Handshake, LanguageHint, ModelSpec, ProtocolError, RequestId,
@@ -59,6 +60,7 @@ struct ActiveAudio {
     model: ModelSpec,
     language: LanguageHint,
     next_sequence: u32,
+    next_preview: u32,
 }
 
 /// One worker connection. The engine lives for the life of the worker process.
@@ -193,7 +195,18 @@ impl<E: SpeechEngine> Worker<E> {
             },
         )?;
         match self.engine.load_model(engine_model(&model)) {
-            Ok(()) => {
+            Ok(metadata) => {
+                if metadata.sample_rate_hz != AudioFormat::SAMPLE_RATE_HZ
+                    || metadata.channels != voxa_speech_engine::CHANNELS
+                {
+                    self.loaded = None;
+                    let _ = self.engine.unload_model();
+                    return self.terminal(
+                        request_id,
+                        TerminalError::UnsupportedModel { model },
+                        output,
+                    );
+                }
                 self.loaded = Some(model.clone());
                 self.finished.insert(request_id);
                 write_event(
@@ -207,7 +220,7 @@ impl<E: SpeechEngine> Worker<E> {
             }
             Err(error) => {
                 self.loaded = None;
-                self.terminal(request_id, engine_error(error), output)
+                self.terminal(request_id, engine_error(error, &model), output)
             }
         }
     }
@@ -223,6 +236,10 @@ impl<E: SpeechEngine> Worker<E> {
         if self.active.is_some() {
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
+        let model = self
+            .loaded
+            .clone()
+            .unwrap_or(ModelSpec::ParakeetUnifiedEnglish);
         match self.engine.unload_model() {
             Ok(()) => {
                 self.loaded = None;
@@ -231,7 +248,7 @@ impl<E: SpeechEngine> Worker<E> {
             }
             Err(error) => {
                 self.loaded = None;
-                self.terminal(request_id, engine_error(error), output)
+                self.terminal(request_id, engine_error(error, &model), output)
             }
         }
     }
@@ -264,10 +281,8 @@ impl<E: SpeechEngine> Worker<E> {
         if self.loaded.as_ref() != Some(&model) {
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
-        let request = TranscriptionRequest {
-            model: engine_model(&model),
-            live_preview: options.live_preview,
-        };
+        let request = TranscriptionRequest::new(engine_model(&model), options.live_preview)
+            .with_language(engine_language(&options.language));
         match self.engine.begin_transcription(request) {
             Ok(()) => {
                 write_event(
@@ -283,11 +298,12 @@ impl<E: SpeechEngine> Worker<E> {
                         model,
                         language: options.language,
                         next_sequence: 1,
+                        next_preview: 1,
                     },
                 ));
                 Ok(())
             }
-            Err(error) => self.terminal(request_id, engine_error(error), output),
+            Err(error) => self.terminal(request_id, engine_error(error, &model), output),
         }
     }
 
@@ -328,8 +344,9 @@ impl<E: SpeechEngine> Worker<E> {
             self.active = None;
             return self.terminal(request_id, TerminalError::InvalidAudioChunk, output);
         }
+        let model = active.model.clone();
         match self.engine.push_audio(samples) {
-            Ok(()) => {
+            Ok(previews) => {
                 active.next_sequence += 1;
                 write_event(
                     output,
@@ -338,12 +355,25 @@ impl<E: SpeechEngine> Worker<E> {
                         sequence,
                         samples: samples.len() as u32,
                     },
-                )
+                )?;
+                for preview in previews {
+                    let preview_sequence = active.next_preview;
+                    active.next_preview = active.next_preview.saturating_add(1);
+                    write_event(
+                        output,
+                        &Event::Partial {
+                            request_id,
+                            sequence: preview_sequence,
+                            text: preview.text,
+                        },
+                    )?;
+                }
+                Ok(())
             }
             Err(error) => {
                 self.engine.cancel();
                 self.active = None;
-                self.terminal(request_id, engine_error(error), output)
+                self.terminal(request_id, engine_error(error, &model), output)
             }
         }
     }
@@ -396,8 +426,9 @@ impl<E: SpeechEngine> Worker<E> {
                 )
             }
             Err(error) => {
+                let model = active.model.clone();
                 self.engine.cancel();
-                self.terminal(request_id, engine_error(error), output)
+                self.terminal(request_id, engine_error(error, &model), output)
             }
         }
     }
@@ -429,10 +460,21 @@ fn engine_model(model: &ModelSpec) -> EngineModel {
     }
 }
 
-fn engine_error(error: EngineError) -> TerminalError {
+fn engine_language(language: &LanguageHint) -> EngineLanguageHint {
+    EngineLanguageHint::parse(language.as_str()).unwrap_or_default()
+}
+
+fn engine_error(error: EngineError, model: &ModelSpec) -> TerminalError {
     match error {
+        EngineError::UnsupportedModel => TerminalError::UnsupportedModel {
+            model: model.clone(),
+        },
         EngineError::ModelUnavailable => TerminalError::ModelUnavailable,
         EngineError::NotReady => TerminalError::NotReady,
+        EngineError::PreviewUnsupported => TerminalError::PreviewUnsupported,
+        // Protocol version 1 has no dedicated language error. Its
+        // transcription failure guidance covers unsupported languages.
+        EngineError::UnsupportedLanguage => TerminalError::TranscriptionFailed,
         EngineError::TranscriptionFailed => TerminalError::TranscriptionFailed,
         EngineError::Internal => TerminalError::Internal,
     }
@@ -562,10 +604,20 @@ mod tests {
                     sequence: 1,
                     samples: 640,
                 },
+                Event::Partial {
+                    request_id: id(2),
+                    sequence: 1,
+                    text: "mock preview: 640 samples".into(),
+                },
                 Event::AudioAck {
                     request_id: id(2),
                     sequence: 2,
                     samples: 320,
+                },
+                Event::Partial {
+                    request_id: id(2),
+                    sequence: 2,
+                    text: "mock preview: 960 samples".into(),
                 },
                 Event::Final {
                     request_id: id(2),
@@ -854,6 +906,123 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "incompatible speech protocol version. Peer offered 2. The supported version range is 1..=1"
+        );
+    }
+
+    #[test]
+    fn batch_only_engine_rejects_previews_and_keeps_final_delivery() {
+        let engine = MockEngine::new().with_capabilities(
+            voxa_speech_engine::ModelCapabilities::streaming_english().batch_only(),
+        );
+        let (output, result) = run(
+            |input| {
+                write_command(
+                    input,
+                    &Command::LoadModel {
+                        request_id: id(1),
+                        model: parakeet(),
+                        unload_after_minutes: None,
+                    },
+                )
+                .unwrap();
+                write_command(
+                    input,
+                    &Command::BeginAudio {
+                        request_id: id(2),
+                        model: parakeet(),
+                        session_id: 7,
+                        format: AudioFormat::CANONICAL,
+                        options: RecognitionOptions {
+                            live_preview: true,
+                            ..RecognitionOptions::default()
+                        },
+                    },
+                )
+                .unwrap();
+                write_command(
+                    input,
+                    &Command::BeginAudio {
+                        request_id: id(3),
+                        model: parakeet(),
+                        session_id: 7,
+                        format: AudioFormat::CANONICAL,
+                        options: RecognitionOptions::default(),
+                    },
+                )
+                .unwrap();
+                write_audio(input, id(3), 1, &[0; 16]).unwrap();
+                write_command(
+                    input,
+                    &Command::EndAudio {
+                        request_id: id(3),
+                        last_sequence: 1,
+                    },
+                )
+                .unwrap();
+            },
+            engine,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let events = events(&output);
+        assert!(events.contains(&Event::Error {
+            request_id: id(2),
+            error: TerminalError::PreviewUnsupported,
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Partial { .. }))
+        );
+        assert!(events.contains(&Event::Final {
+            request_id: id(3),
+            text: "mock transcript: 16 samples".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 0,
+        }));
+    }
+
+    #[test]
+    fn unsupported_language_is_rejected_before_audio_is_accepted() {
+        let (output, result) = run(
+            |input| {
+                write_command(
+                    input,
+                    &Command::LoadModel {
+                        request_id: id(1),
+                        model: parakeet(),
+                        unload_after_minutes: None,
+                    },
+                )
+                .unwrap();
+                write_command(
+                    input,
+                    &Command::BeginAudio {
+                        request_id: id(2),
+                        model: parakeet(),
+                        session_id: 7,
+                        format: AudioFormat::CANONICAL,
+                        options: RecognitionOptions {
+                            language: LanguageHint::new("es").unwrap(),
+                            ..RecognitionOptions::default()
+                        },
+                    },
+                )
+                .unwrap();
+            },
+            MockEngine::new(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let events = events(&output);
+        assert!(events.contains(&Event::Error {
+            request_id: id(2),
+            error: TerminalError::TranscriptionFailed,
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::AudioAccepted { .. }))
         );
     }
 

@@ -110,6 +110,14 @@ fn executable_handshakes_transcribes_with_mock_engine_and_exits_on_disconnect() 
             samples: 640,
         })
     );
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Partial {
+            request_id: id(2),
+            sequence: 1,
+            text: "mock preview: 640 samples".into(),
+        })
+    );
     write_command(
         &mut stdin,
         &Command::EndAudio {
