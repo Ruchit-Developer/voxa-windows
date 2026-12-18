@@ -55,6 +55,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Dashboard, settings and shortcuts | [dashboard.h](src/dashboard.h), [preferences.h](src/preferences.h), [shortcuts.h](src/shortcuts.h) |
 | Capture and media restoration | [capture.h](src/capture.h), [media.h](src/media.h), [ducking.h](src/ducking.h) |
 | Native text insertion and manual copy fallback | [insertion.rs](crates/voxa-platform/src/insertion.rs), [insertion tests](crates/voxa-platform/tests/insertion.rs) |
+| Native paste gestures | [Quartz](crates/voxa-platform-macos/src/lib.rs), [SendInput](crates/voxa-platform-windows/src/lib.rs), [XTest and Wayland portal](crates/voxa-platform-linux/src/lib.rs) |
 | Temporary clipboard staging and restoration | [pasteboard.h](src/pasteboard.h), [private pasteboard checks](tests/pasteboard.m) |
 | Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [Cleanup.swift](src/Cleanup.swift) |
 | Portable workflow, vocabulary and formatting | [workflow.rs](crates/voxa-core/src/workflow.rs), [workflow tests](crates/voxa-core/tests/workflow.rs) |

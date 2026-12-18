@@ -85,6 +85,10 @@ impl Clipboard for Mock {
         })
     }
 
+    fn is_current(&mut self, lease: &Lease) -> Result<bool, Unavailable> {
+        Ok(self.leased && self.generation == lease.generation)
+    }
+
     fn restore_if_current(&mut self, lease: Lease) -> Result<Restoration, Unavailable> {
         self.leased = false;
         if self.generation != lease.generation {

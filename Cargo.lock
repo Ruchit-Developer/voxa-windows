@@ -5950,6 +5950,7 @@ dependencies = [
  "sha2 0.10.9",
  "transcribe-cpp",
  "voxa-core",
+ "voxa-platform-macos",
 ]
 
 [[package]]
@@ -5959,6 +5960,27 @@ version = "0.1.0"
 [[package]]
 name = "voxa-platform"
 version = "0.1.0"
+
+[[package]]
+name = "voxa-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "voxa-platform",
+]
+
+[[package]]
+name = "voxa-platform-macos"
+version = "0.1.0"
+dependencies = [
+ "voxa-platform",
+]
+
+[[package]]
+name = "voxa-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "voxa-platform",
+]
 
 [[package]]
 name = "voxa-speech"

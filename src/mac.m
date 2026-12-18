@@ -366,6 +366,13 @@ bool modifiers_down(void) {
 
 #include "spacing.h"
 
+extern bool voxa_post_paste(void *context, bool (*check)(void *));
+static bool checkPaste(void *context) {
+    // The synchronous Rust bridge borrows this block on the AppKit thread.
+    bool (^check)(void) = (__bridge bool (^)(void))context;
+    return check();
+}
+
 // Every editor receives a paste event. Web editors can acknowledge an
 // AXSelectedText write without updating their document or firing input events.
 int paste_text(const char *text) {
@@ -397,36 +404,30 @@ int paste_text(const char *text) {
     if (!paste.current) return Clipboard;
     if (modifiers_down()) return Busy;
 
-    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
-    CGEventRef down = CGEventCreateKeyboardEvent(source,kVK_ANSI_V,true);
-    CGEventRef up = CGEventCreateKeyboardEvent(source,kVK_ANSI_V,false);
-    if (source) CFRelease(source);
-    if (!down || !up) {
-        if (down) CFRelease(down);
-        if (up) CFRelease(up);
-        return Uncertain;
-    }
     BOOL wrote = [paste stageLocal:payload];
-    // Pasteboard calls can block. Revalidate before posting the key pair.
-    enum Delivery result=Sent;
-    if (!wrote || !paste.current) result=Clipboard;
-    else if (!AXIsProcessTrusted()) result=Permission;
-    else if (protectedInput()) result=Protected;
-    else if (sessionHost && ![sessionHost isEqual:browserHost()]) result=Changed;
-    else if (!sameSelection() || !stillFocused()) result=Changed;
-    else if (modifiers_down()) result=Busy;
-    else if (!paste.current) result=Clipboard;
+    __block enum Delivery result = Clipboard;
+    if (wrote && paste.current) {
+        result = Uncertain;
+        // Quartz prepares both events first. Check the destination and lease
+        // after that work, immediately before the single Command-V pair.
+        bool (^guard)(void) = ^bool{
+            if (!AXIsProcessTrusted()) result=Permission;
+            else if (protectedInput()) result=Protected;
+            else if (sessionHost && ![sessionHost isEqual:browserHost()]) result=Changed;
+            else if (!sameSelection() || !stillFocused()) result=Changed;
+            else if (modifiers_down()) result=Busy;
+            else if (!paste.current) result=Clipboard;
+            else return true;
+            return false;
+        };
+        if (voxa_post_paste((__bridge void *)guard, checkPaste)) result=Sent;
+        else if (result==Uncertain && !AXIsProcessTrusted()) result=Permission;
+    }
     if (result==Sent) {
-        CGEventSetFlags(down,kCGEventFlagMaskCommand);
-        CGEventSetFlags(up,kCGEventFlagMaskCommand);
-        CGEventPost(kCGHIDEventTap,down);
-        CGEventPost(kCGHIDEventTap,up);
         [paste arm];
         if (learnAt && !learnAt.rangeValue.length && oldLength>=0 && learnAt.rangeValue.location<=(NSUInteger)oldLength)
             followPaste(payload,learnAt.rangeValue.location,oldLength+payload.length);
     } else [paste finish];
-    CFRelease(down);
-    CFRelease(up);
     return result;
 }
 

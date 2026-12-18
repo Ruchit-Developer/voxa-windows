@@ -2,8 +2,8 @@ use voxa_platform::{
     Authorization, Capability, Clipboard, Fallback, Permission, Platform, Restoration, Shortcuts,
     SystemIntegration, Unavailable,
     insertion::{
-        Blocked, DestinationState, InsertionFacility, InsertionOutcome, TextInsertion,
-        copy_manually, finish_insertion, insert_text,
+        Blocked, Destination, DestinationState, InsertionFacility, InsertionOutcome,
+        NativeInsertion, PasteGesture, TextInsertion, copy_manually, finish_insertion, insert_text,
     },
     permissions::Desktop,
 };
@@ -15,6 +15,9 @@ struct Mock {
     generation: u64,
     leased: Option<u64>,
     restore_count: usize,
+    ownership_checks: usize,
+    replace_at: Option<usize>,
+    unreadable: bool,
     probe_error: Option<Unavailable>,
 }
 
@@ -54,6 +57,16 @@ impl Clipboard for Mock {
         self.generation += 1;
         self.leased = Some(self.generation);
         Ok(Lease(self.generation))
+    }
+    fn is_current(&mut self, lease: &Lease) -> Result<bool, Unavailable> {
+        self.ownership_checks += 1;
+        if self.replace_at == Some(self.ownership_checks) {
+            self.copy("newer")?;
+        }
+        if self.unreadable {
+            return Err(Unavailable::TemporarilyUnavailable);
+        }
+        Ok(self.leased == Some(lease.0) && self.generation == lease.0)
     }
     fn restore_if_current(&mut self, lease: Lease) -> Result<Restoration, Unavailable> {
         self.restore_count += 1;
@@ -108,10 +121,15 @@ impl TextInsertion for FakeInsertion {
         }
         self.modifiers
     }
-    fn insert(&mut self, _: &Self::Target) -> Result<(), Unavailable> {
+    fn insert(
+        &mut self,
+        _: &Self::Target,
+        still_current: &mut dyn FnMut() -> Result<(), Blocked>,
+    ) -> Result<(), Blocked> {
+        still_current()?;
         self.posts += 1;
         match self.insert_result {
-            Some(error) => Err(error),
+            Some(error) => Err(error.into()),
             None => Ok(()),
         }
     }
@@ -247,7 +265,7 @@ fn adapter_failure_restores_clipboard_without_retrying_paste() {
         (Unavailable::Unsupported, Blocked::Unsupported),
         (
             Unavailable::TemporarilyUnavailable,
-            Blocked::ClipboardUnavailable,
+            Blocked::PlatformUnavailable,
         ),
     ] {
         let mut platform = Mock::default();
@@ -348,4 +366,87 @@ fn unavailable_capability_blocks_before_staging_or_posting() {
         assert_eq!(platform.generation, 0);
         assert_eq!(platform.restore_count, 0);
     }
+}
+
+#[test]
+fn changed_or_unverifiable_lease_never_posts() {
+    for replace_at in [Some(1), Some(2), None] {
+        let mut platform = Mock {
+            replace_at,
+            unreadable: replace_at.is_none(),
+            ..Mock::default()
+        };
+        let mut target = insertion();
+        assert!(matches!(
+            insert_text(&mut platform, &mut target, &"window", "staged"),
+            InsertionOutcome::Blocked(Blocked::ClipboardUnavailable)
+        ));
+        assert_eq!(target.posts, 0);
+        assert_eq!(platform.restore_count, 1);
+        assert_eq!(platform.leased, None);
+        assert_eq!(
+            platform.clipboard,
+            if replace_at.is_some() { "newer" } else { "old" }
+        );
+    }
+}
+
+struct Field;
+impl Destination for Field {
+    type Target = u32;
+    fn capture(&mut self) -> Result<u32, Unavailable> {
+        Ok(42)
+    }
+    fn check(&mut self, target: &u32) -> DestinationState {
+        if *target == 42 {
+            DestinationState::Ready
+        } else {
+            DestinationState::Changed
+        }
+    }
+    fn modifiers_down(&mut self) -> bool {
+        false
+    }
+}
+struct Portal<'a>(&'a mut usize);
+impl PasteGesture for Portal<'_> {
+    fn facility(&self) -> InsertionFacility {
+        InsertionFacility::WaylandRemoteDesktopPortal
+    }
+    fn post(&mut self, guard: &mut dyn FnMut() -> bool) -> Result<(), Unavailable> {
+        // The second guard runs after a simulated modifier round trip.
+        if !guard() || !guard() {
+            return Err(Unavailable::TemporarilyUnavailable);
+        }
+        *self.0 += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn native_transport_requires_matching_desktop_and_current_lease_at_v_down() {
+    let mut posts = 0;
+    for (desktop, available) in [(Desktop::X11, true), (Desktop::Wayland, false)] {
+        assert!(matches!(
+            NativeInsertion::new(desktop, available, Field, Portal(&mut posts)),
+            Err(Unavailable::Unsupported)
+        ));
+    }
+    let mut adapter =
+        NativeInsertion::new(Desktop::Wayland, true, Field, Portal(&mut posts)).unwrap();
+    let field = adapter.capture().unwrap();
+    let mut platform = Mock {
+        replace_at: Some(3),
+        ..Mock::default()
+    };
+    assert!(matches!(
+        insert_text(&mut platform, &mut adapter, &field, "payload"),
+        InsertionOutcome::Blocked(Blocked::ClipboardUnavailable)
+    ));
+    assert_eq!(platform.clipboard, "newer");
+    assert!(matches!(
+        insert_text(&mut platform, &mut adapter, &field, "payload"),
+        InsertionOutcome::Inserted(_)
+    ));
+    assert_eq!(posts, 1);
 }
