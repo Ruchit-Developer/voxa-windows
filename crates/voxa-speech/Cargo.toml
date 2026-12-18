@@ -2,3 +2,8 @@
 name = "voxa-speech"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+voxa-speech-protocol.workspace = true
+voxa-speech-transport.workspace = true
+voxa-speech-engine.workspace = true
