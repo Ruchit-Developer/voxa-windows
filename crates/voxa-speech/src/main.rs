@@ -5,13 +5,14 @@
 //!
 //! With no arguments the worker serves the deterministic mock engine.
 //! `--version` prints the binary version and exits without opening the
-//! protocol. When built with the `whisper` feature,
-//! `--engine whisper [--model-dir PATH]` serves the real Whisper engine using
-//! local model files (see `VOXA_MODEL_DIR` for the default models directory).
-//! Unknown invocations fail with a usage message and exit code 2.
+//! protocol. With the `parakeet` feature, `--engine parakeet [--model-dir
+//! PATH]` serves real Parakeet streaming inference; with the `whisper` feature,
+//! `--engine whisper [--model-dir PATH]` serves real Whisper batch inference.
+//! Both use local model files only (see `VOXA_MODEL_DIR` for the default models
+//! directory). Unknown invocations fail with a usage message and exit code 2.
 
 use std::ffi::OsStr;
-#[cfg(feature = "whisper")]
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use voxa_speech::WorkerError;
@@ -19,6 +20,10 @@ use voxa_speech::WorkerError;
 enum Invocation {
     Mock,
     Version,
+    #[cfg(feature = "parakeet")]
+    Parakeet {
+        models_dir: Option<PathBuf>,
+    },
     #[cfg(feature = "whisper")]
     Whisper {
         models_dir: Option<PathBuf>,
@@ -32,6 +37,8 @@ fn main() -> ExitCode {
             println!("voxa-speech {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "parakeet")]
+        Ok(Invocation::Parakeet { models_dir }) => run(serve_parakeet_stdio(models_dir)),
         #[cfg(feature = "whisper")]
         Ok(Invocation::Whisper { models_dir }) => run(serve_whisper_stdio(models_dir)),
         Err(()) => {
@@ -60,11 +67,9 @@ fn parse_args() -> Result<Invocation, ()> {
         Some(arg) if arg == OsStr::new("--version") && args.next().is_none() => {
             Ok(Invocation::Version)
         }
-        #[cfg(feature = "whisper")]
+        #[cfg(any(feature = "parakeet", feature = "whisper"))]
         Some(arg) if arg == OsStr::new("--engine") => {
-            if args.next().as_deref() != Some(OsStr::new("whisper")) {
-                return Err(());
-            }
+            let engine = args.next().ok_or(())?;
             let mut models_dir = None;
             while let Some(flag) = args.next() {
                 if flag != OsStr::new("--model-dir") || models_dir.is_some() {
@@ -75,7 +80,19 @@ fn parse_args() -> Result<Invocation, ()> {
                 };
                 models_dir = Some(PathBuf::from(value));
             }
-            Ok(Invocation::Whisper { models_dir })
+            if cfg!(feature = "parakeet") && engine == OsStr::new("parakeet") {
+                #[cfg(feature = "parakeet")]
+                return Ok(Invocation::Parakeet { models_dir });
+                #[allow(unreachable_code)]
+                return Err(());
+            }
+            if cfg!(feature = "whisper") && engine == OsStr::new("whisper") {
+                #[cfg(feature = "whisper")]
+                return Ok(Invocation::Whisper { models_dir });
+                #[allow(unreachable_code)]
+                return Err(());
+            }
+            Err(())
         }
         Some(_) => Err(()),
     }
@@ -87,6 +104,15 @@ fn serve_stdio() -> Result<(), WorkerError> {
     let mut input = stdin.lock();
     let mut output = stdout.lock();
     voxa_speech::serve(&mut input, &mut output)
+}
+
+#[cfg(feature = "parakeet")]
+fn serve_parakeet_stdio(models_dir: Option<PathBuf>) -> Result<(), WorkerError> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    voxa_speech::serve_parakeet(&mut input, &mut output, models_dir.as_deref())
 }
 
 #[cfg(feature = "whisper")]

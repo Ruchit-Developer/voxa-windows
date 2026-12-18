@@ -72,7 +72,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Speech worker supervisor | [supervisor](crates/voxa-speech-client/src/supervisor.rs), [supervisor tests](crates/voxa-speech/tests/supervisor.rs) |
 | Speech worker entry point and protocol handler | [main.rs](crates/voxa-speech/src/main.rs), [lib.rs](crates/voxa-speech/src/lib.rs), [worker tests](crates/voxa-speech/tests/worker.rs) |
 | Worker engine interface, capabilities and mock engine | [voxa-speech-engine](crates/voxa-speech-engine/src/lib.rs), [contract tests](crates/voxa-speech-engine/tests/contract.rs) |
-| Local Whisper worker inference and model fixtures | [pipe loop](crates/voxa-speech/src/whisper.rs), [whisper.rs](crates/voxa-speech-engine/src/whisper.rs), [engine tests](crates/voxa-speech-engine/tests/whisper.rs), [worker tests](crates/voxa-speech/tests/whisper.rs) |
+| Local Parakeet and Whisper worker inference and model fixtures | [parakeet.rs](crates/voxa-speech-engine/src/parakeet.rs), [whisper pipe loop](crates/voxa-speech/src/whisper.rs), [whisper.rs](crates/voxa-speech-engine/src/whisper.rs), [engine tests](crates/voxa-speech-engine/tests/parakeet.rs), [worker tests](crates/voxa-speech/tests/parakeet.rs), [Whisper worker tests](crates/voxa-speech/tests/whisper.rs) |
 
 When changing a native callback, trace both ends of the Rust FFI boundary. Check ownership, pointer lifetime, thread affinity and what happens if a callback arrives during teardown. Explain safety assumptions next to unsafe code.
 
@@ -108,6 +108,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Rust logic | `cargo test --locked` and focused regression tests |
 | PCM normalization and resampling | `cargo test --locked -p voxa-audio --test normalize` |
 | Push-to-talk and hands-free triggers | `cargo test --locked -p voxa-core --test triggers` and `cargo test --locked -p voxa-audio --test triggers`; hardware: `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` |
+| Local Parakeet worker inference | `cargo test --locked -p voxa-speech-engine --features parakeet --test parakeet` and `cargo test --locked -p voxa-speech --features parakeet --test parakeet`; verified fixtures: add `-- --ignored --nocapture` |
 | Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
 | Cross-platform workspace CI | Workspace GitHub Actions workflow (macOS, Windows, Linux) |

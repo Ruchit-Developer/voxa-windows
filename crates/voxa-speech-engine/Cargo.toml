@@ -15,6 +15,10 @@ transcribe-cpp = { workspace = true, optional = true }
 
 [features]
 default = []
+# Real Parakeet streaming inference through transcribe.cpp (CPU path).
+parakeet = ["dep:transcribe-cpp", "dep:sha2"]
+# Parakeet inference with the Metal backend enabled where supported.
+parakeet-metal = ["parakeet", "transcribe-cpp/metal"]
 # Real Whisper inference through transcribe.cpp (CPU path).
 whisper = ["dep:transcribe-cpp", "dep:sha2"]
 # Whisper inference with the Metal backend enabled where supported.
