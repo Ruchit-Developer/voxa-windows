@@ -285,4 +285,36 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(view_text(&view, cx), None);
     }
+
+    #[gpui::test]
+    fn protected_destination_hides_preview_without_exposing_text(cx: &mut TestAppContext) {
+        use voxa_core::protection::DestinationState;
+
+        let mut harness = Harness::new(true);
+        let session = harness.start();
+        let subscription = harness.workflow.subscribe_preview();
+        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+
+        assert_eq!(
+            harness.preview(session, 1, "private preview"),
+            TranscriptOutcome::Preview
+        );
+        cx.run_until_parked();
+        assert_eq!(view_text(&view, cx).as_deref(), Some("private preview"));
+
+        assert!(
+            harness
+                .workflow
+                .observe_destination(session, DestinationState::Protected)
+        );
+        cx.run_until_parked();
+        assert_eq!(view_text(&view, cx), None);
+
+        assert_eq!(
+            harness.preview(session, 2, "more private words"),
+            TranscriptOutcome::Accepted
+        );
+        cx.run_until_parked();
+        assert_eq!(view_text(&view, cx), None);
+    }
 }

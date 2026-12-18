@@ -237,6 +237,20 @@ impl PreviewPublisher {
         true
     }
 
+    /// Clear the displayed preview without ending the active session. Later
+    /// publishes for the active session with a higher sequence can display
+    /// text again. No-op while no preview is displayed or after shutdown.
+    pub fn hide(&self) {
+        let waiters = {
+            let mut shared = self.0.lock().unwrap();
+            if shared.closed || !clear_latest(&mut shared) {
+                return;
+            }
+            std::mem::take(&mut shared.waiters)
+        };
+        wake(waiters);
+    }
+
     /// Clear the displayed preview and stop accepting previews for the
     /// current session. A later newer session can begin normally.
     pub fn clear(&self) {

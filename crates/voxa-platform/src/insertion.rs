@@ -47,7 +47,11 @@ pub enum DestinationState {
 }
 
 impl DestinationState {
-    fn ready(self) -> Result<(), Blocked> {
+    /// Map an observed destination to the reason automatic insertion is
+    /// blocked. Only [`DestinationState::Ready`] permits staging or posting;
+    /// protected and unknown targets fail closed without touching the
+    /// clipboard.
+    pub fn ensure_ready(self) -> Result<(), Blocked> {
         match self {
             Self::Ready => Ok(()),
             Self::Changed => Err(Blocked::ChangedDestination),
@@ -145,13 +149,17 @@ impl<D: Destination, G: PasteGesture> TextInsertion for NativeInsertion<D, G> {
         let mut failure = None;
         let mut first = true;
         let result = self.gesture.post(&mut || {
-            let ready = self.destination.check(target).ready().and_then(|()| {
-                // On Linux the second guard runs with our own Ctrl held.
-                if first && self.destination.modifiers_down() {
-                    return Err(Blocked::ModifiersDown);
-                }
-                still_current()
-            });
+            let ready = self
+                .destination
+                .check(target)
+                .ensure_ready()
+                .and_then(|()| {
+                    // On Linux the second guard runs with our own Ctrl held.
+                    if first && self.destination.modifiers_down() {
+                        return Err(Blocked::ModifiersDown);
+                    }
+                    still_current()
+                });
             first = false;
             failure = ready.err();
             ready.is_ok()
@@ -225,7 +233,7 @@ where
     if let Err(reason) = permission(platform) {
         return InsertionOutcome::Blocked(reason);
     }
-    if let Err(reason) = insertion.check(target).ready() {
+    if let Err(reason) = insertion.check(target).ensure_ready() {
         return InsertionOutcome::Blocked(reason);
     }
     if insertion.modifiers_down() {
@@ -260,7 +268,7 @@ where
     } else {
         insertion
             .check(target)
-            .ready()
+            .ensure_ready()
             .and_then(|()| current())
             .and_then(|()| insertion.insert(target, &mut current))
     };
