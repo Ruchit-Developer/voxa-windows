@@ -422,6 +422,9 @@ impl<B: MicrophoneCapture> Drop for AudioRecorder<B> {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod hardware;
+
 #[cfg(test)]
 mod tests {
     use super::*;
