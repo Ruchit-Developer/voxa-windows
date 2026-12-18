@@ -12,8 +12,10 @@ use crate::{
     AppCommand, AppError, AppEvent, AppState, CommandError, CommandOutcome, SessionId,
     delivery::{DeliveryGate, PendingDelivery},
     preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription},
+    protection::{BlockedDelivery, DeliveryAccess, PreviewAccess, ProtectionPolicy},
 };
 use std::fmt;
+use voxa_platform::insertion::DestinationState;
 
 /// Observable result of routing one service event through the workflow.
 ///
@@ -28,14 +30,20 @@ pub enum TranscriptOutcome {
     Preview,
     /// A final transcript is ready for one host delivery attempt.
     Deliver(PendingDelivery),
+    /// A final transcript was accepted but destination protection blocks
+    /// automatic delivery. The host may offer an explicit manual fallback
+    /// without staging or pasting automatically.
+    Blocked(BlockedDelivery),
     /// Host-confirmed delivery completed the session.
     Delivered(SessionId),
 }
 
-/// Owns preview display state and the delivery gate for one core state owner.
+/// Owns preview display state, destination protection and the delivery gate
+/// for one core state owner.
 pub struct TranscriptWorkflow {
     previews: PreviewPublisher,
     delivery: DeliveryGate,
+    protection: ProtectionPolicy,
 }
 
 impl Default for TranscriptWorkflow {
@@ -49,7 +57,31 @@ impl TranscriptWorkflow {
         Self {
             previews: PreviewPublisher::new(),
             delivery: DeliveryGate::new(),
+            protection: ProtectionPolicy::new(),
         }
+    }
+
+    /// Read-only destination protection state for the active session.
+    pub fn protection(&self) -> &ProtectionPolicy {
+        &self.protection
+    }
+
+    /// Report the destination captured when recording starts or a fresh
+    /// destination recheck before previews are displayed and before accepting
+    /// a final transcript.
+    ///
+    /// Stale or inactive sessions are ignored. Observing a protected target
+    /// clears the displayed preview and latches protection for the rest of the
+    /// session so automatic delivery can never stage transcript text on the
+    /// clipboard. Non-ready observations also hide the current preview.
+    pub fn observe_destination(&mut self, session: SessionId, state: DestinationState) -> bool {
+        if !self.protection.observe(session, state) {
+            return false;
+        }
+        if self.protection.preview() == PreviewAccess::Suppressed {
+            self.previews.hide();
+        }
+        true
     }
 
     /// Latest provisional preview state.
@@ -85,10 +117,13 @@ impl TranscriptWorkflow {
             CommandOutcome::RecordingStarted(session) => {
                 self.previews.begin_session(session);
                 self.delivery.begin_session(session);
+                self.protection
+                    .begin_session(session, DestinationState::Ready);
             }
             CommandOutcome::Cancelled(session) => {
                 self.previews.end_session(session);
                 self.delivery.abort(session);
+                self.protection.end_session(session);
             }
             CommandOutcome::Finalizing(_)
             | CommandOutcome::SettingsUpdated
@@ -98,14 +133,17 @@ impl TranscriptWorkflow {
         Ok(outcome)
     }
 
-    /// Route one service notification through `AppState`.
+    /// Route one service notification through `AppState` using the latest
+    /// observed destination state.
     ///
     /// Rejected events leave previews and the delivery gate unchanged. An
-    /// accepted `Partial` updates display-only preview state. An accepted
-    /// `Completed` clears previews and yields one pending delivery. A raw
-    /// `Delivered` event is accepted only when the gate already holds a
-    /// pending final for that session; hosts normally call
-    /// [`Self::confirm_delivery`] after a successful delivery attempt.
+    /// accepted `Partial` updates display-only preview state unless the
+    /// destination policy suppresses previews. An accepted `Completed` clears
+    /// previews and yields one pending delivery or a typed blocked outcome
+    /// when the destination is not verified ready. A raw `Delivered` event is
+    /// accepted only when the gate already holds a pending final for that
+    /// session; hosts normally call [`Self::confirm_delivery`] after a
+    /// successful delivery attempt.
     pub fn accept_event(&mut self, state: &mut AppState, event: AppEvent) -> TranscriptOutcome {
         match event {
             AppEvent::Delivered(session) => {
@@ -117,6 +155,7 @@ impl TranscriptWorkflow {
                 }
                 let confirmed = self.delivery.confirm_delivery(session);
                 debug_assert!(confirmed);
+                self.protection.end_session(session);
                 TranscriptOutcome::Delivered(session)
             }
             AppEvent::Failed { session, error } => {
@@ -128,6 +167,7 @@ impl TranscriptWorkflow {
                 }
                 self.previews.end_session(session);
                 self.delivery.abort(session);
+                self.protection.end_session(session);
                 TranscriptOutcome::Accepted
             }
             other => {
@@ -140,7 +180,10 @@ impl TranscriptWorkflow {
                         sequence,
                         text,
                     } => {
-                        if self.previews.publish(session, sequence, text) {
+                        if self.protection.preview() == PreviewAccess::Suppressed {
+                            self.previews.hide();
+                            TranscriptOutcome::Accepted
+                        } else if self.previews.publish(session, sequence, text) {
                             TranscriptOutcome::Preview
                         } else {
                             TranscriptOutcome::Rejected
@@ -148,22 +191,45 @@ impl TranscriptWorkflow {
                     }
                     AppEvent::Completed { session, text } => {
                         self.previews.end_session(session);
-                        if let Some(pending) = self.delivery.accept_final(session, text).cloned() {
-                            TranscriptOutcome::Deliver(pending)
-                        } else {
-                            // Fail closed if the gate ever diverges from state:
-                            // never keep the session stuck in delivering or
-                            // allow a second automatic commit.
-                            if state
-                                .accept_event(AppEvent::Failed {
-                                    session,
-                                    error: AppError::DeliveryBlocked,
-                                })
-                                .is_some()
-                            {
-                                self.delivery.abort(session);
+                        match self.protection.delivery() {
+                            DeliveryAccess::Allowed => {
+                                if let Some(pending) =
+                                    self.delivery.accept_final(session, text).cloned()
+                                {
+                                    TranscriptOutcome::Deliver(pending)
+                                } else {
+                                    // Fail closed if the gate ever diverges from state:
+                                    // never keep the session stuck in delivering or
+                                    // allow a second automatic commit.
+                                    if state
+                                        .accept_event(AppEvent::Failed {
+                                            session,
+                                            error: AppError::DeliveryBlocked,
+                                        })
+                                        .is_some()
+                                    {
+                                        self.delivery.abort(session);
+                                        self.protection.end_session(session);
+                                    }
+                                    TranscriptOutcome::Rejected
+                                }
                             }
-                            TranscriptOutcome::Rejected
+                            DeliveryAccess::Blocked(reason) => {
+                                if state
+                                    .accept_event(AppEvent::Failed {
+                                        session,
+                                        error: AppError::DeliveryBlocked,
+                                    })
+                                    .is_none()
+                                {
+                                    return TranscriptOutcome::Rejected;
+                                }
+                                self.delivery.abort(session);
+                                self.protection.end_session(session);
+                                TranscriptOutcome::Blocked(BlockedDelivery::new(
+                                    session, reason, text,
+                                ))
+                            }
                         }
                     }
                     AppEvent::RecordingStarted(session) => {
@@ -178,6 +244,30 @@ impl TranscriptWorkflow {
                 }
             }
         }
+    }
+
+    /// Route one service event after reporting a fresh destination state.
+    ///
+    /// Use this for recording start and before previews or a final transcript
+    /// so the protection policy sees the same focus and protection changes
+    /// the native adapter observes. Events without a session are routed
+    /// unchanged.
+    pub fn accept_event_with_destination(
+        &mut self,
+        state: &mut AppState,
+        event: AppEvent,
+        destination: DestinationState,
+    ) -> TranscriptOutcome {
+        let session = match &event {
+            AppEvent::RecordingStarted(session)
+            | AppEvent::Partial { session, .. }
+            | AppEvent::Completed { session, .. } => Some(*session),
+            _ => None,
+        };
+        if let Some(session) = session {
+            self.observe_destination(session, destination);
+        }
+        self.accept_event(state, event)
     }
 
     /// Confirm that the host delivered the final transcript for `session`.
@@ -209,6 +299,7 @@ impl TranscriptWorkflow {
         }
         self.previews.end_session(session);
         self.delivery.abort(session);
+        self.protection.end_session(session);
         true
     }
 
@@ -216,6 +307,7 @@ impl TranscriptWorkflow {
     pub fn shutdown(&mut self) {
         self.previews.shutdown();
         self.delivery.clear();
+        self.protection.clear();
     }
 }
 
@@ -225,6 +317,7 @@ impl fmt::Debug for TranscriptWorkflow {
             .debug_struct("TranscriptWorkflow")
             .field("preview", &self.previews.current())
             .field("pending", &self.delivery.pending())
+            .field("protection", &self.protection)
             .finish()
     }
 }

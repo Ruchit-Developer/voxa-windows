@@ -30,6 +30,13 @@
 //! canonical mono 16 kHz signed 16-bit PCM [`Frame`] format negotiated with
 //! the speech worker, preserving duration and continuity across arbitrary input
 //! chunk boundaries.
+//!
+//! [`RecordingRetention`] keeps retryable canonical audio independent of any
+//! speech worker in an owner-only temporary file under a private temporary
+//! root. Memory stays bounded, configured byte, sample and duration limits fail
+//! without truncating retry data, replay yields the exact same PCM sequence
+//! after worker death, and cleanup removes temporary audio after success,
+//! cancellation or expiry.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +50,13 @@ mod normalize;
 pub use normalize::{
     MAX_INPUT_CHANNELS, MAX_INPUT_SAMPLE_RATE_HZ, MIN_INPUT_SAMPLE_RATE_HZ, NormalizeReport,
     PcmFormat, PcmNormalizer, SampleFormat,
+};
+
+mod retention;
+pub use retention::{
+    BYTES_PER_SAMPLE, DEFAULT_RECOVERY_MAX_AGE, DEFAULT_RETENTION_DURATION, NANOS_PER_SAMPLE,
+    RETENTION_IO_BUFFER_BYTES, RecordingRetention, RecoveryAudioStore, RetentionError,
+    RetentionLimit, RetentionLimits, RetentionPolicy, RetentionReplay,
 };
 
 mod session;

@@ -329,7 +329,13 @@ def inverse_features(package, target, *flags):
 
 core = tree("-p", "voxa-core", "-e", "normal", "--prefix", "none")
 assert packages(core) == {
-    "voxa-core", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr"
+    "voxa-core",
+    "voxa-platform",
+    "regex",
+    "regex-automata",
+    "regex-syntax",
+    "aho-corasick",
+    "memchr",
 }, core
 audio = packages(tree("-p", "voxa-audio", "-e", "normal", "--prefix", "none"))
 assert audio == {
@@ -350,6 +356,7 @@ client = packages(tree("-p", "voxa-speech-client", "-e", "normal", "--prefix", "
 assert client == transport | {
     "voxa-speech-client",
     "voxa-core",
+    "voxa-platform",
     "regex",
     "regex-automata",
     "regex-syntax",

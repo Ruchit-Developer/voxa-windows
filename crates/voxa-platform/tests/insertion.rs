@@ -14,6 +14,8 @@ struct Mock {
     clipboard: String,
     generation: u64,
     leased: Option<u64>,
+    stage_calls: usize,
+    copy_calls: usize,
     restore_count: usize,
     ownership_checks: usize,
     replace_at: Option<usize>,
@@ -44,12 +46,14 @@ struct Lease(u64);
 impl Clipboard for Mock {
     type Lease = Lease;
     fn copy(&mut self, text: &str) -> Result<(), Unavailable> {
+        self.copy_calls += 1;
         self.clipboard = text.to_owned();
         self.generation += 1;
         self.leased = None;
         Ok(())
     }
     fn stage_local(&mut self, text: &str) -> Result<Lease, Unavailable> {
+        self.stage_calls += 1;
         if self.leased.is_some() {
             return Err(Unavailable::TemporarilyUnavailable);
         }
@@ -95,6 +99,7 @@ struct FakeInsertion {
     insert_result: Option<Unavailable>,
     ticks: Option<usize>,
     changed_on_tick: usize,
+    state_on_tick: Option<(usize, DestinationState)>,
     modifier_on_tick: Option<usize>,
 }
 
@@ -106,6 +111,11 @@ impl TextInsertion for FakeInsertion {
     fn check(&mut self, _: &Self::Target) -> DestinationState {
         if let Some(ticks) = &mut self.ticks {
             *ticks += 1;
+            if let Some((tick, state)) = self.state_on_tick
+                && *ticks == tick
+            {
+                return state;
+            }
             if *ticks == self.changed_on_tick {
                 return DestinationState::Changed;
             }
@@ -143,6 +153,7 @@ fn insertion() -> FakeInsertion {
         insert_result: None,
         ticks: None,
         changed_on_tick: 0,
+        state_on_tick: None,
         modifier_on_tick: None,
     }
 }
@@ -303,6 +314,69 @@ fn protected_destination_blocks_without_paste() {
     ));
     assert_eq!(target.posts, 0);
     assert_eq!(platform.generation, 0);
+    assert_eq!(platform.stage_calls, 0);
+}
+
+#[test]
+fn protected_and_unknown_targets_never_stage_or_copy_automatically() {
+    for (state, expected, fallback) in [
+        (
+            DestinationState::Protected,
+            Blocked::ProtectedDestination,
+            Fallback::SelectTextManually,
+        ),
+        (
+            DestinationState::Unavailable,
+            Blocked::Unsupported,
+            Fallback::SelectTextManually,
+        ),
+    ] {
+        let mut platform = Mock::default();
+        let mut target = FakeInsertion {
+            state,
+            ..insertion()
+        };
+        let InsertionOutcome::Blocked(reason) =
+            insert_text(&mut platform, &mut target, &"window", "password secret")
+        else {
+            panic!("expected blocked delivery for {state:?}");
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(reason.fallback(), fallback);
+        assert_eq!(target.posts, 0);
+        assert_eq!(platform.stage_calls, 0);
+        assert_eq!(platform.copy_calls, 0);
+        assert_eq!(platform.generation, 0);
+        assert_eq!(platform.clipboard, "");
+    }
+}
+
+#[test]
+fn protection_and_unknown_capability_are_rechecked_after_staging_before_posting() {
+    for (state, expected) in [
+        (DestinationState::Protected, Blocked::ProtectedDestination),
+        (DestinationState::Unavailable, Blocked::Unsupported),
+    ] {
+        let mut platform = Mock::default();
+        // First check and both modifier probes pass. The check after staging
+        // reports the protected or unverifiable target, so no key is posted
+        // and the temporary clipboard payload is restored.
+        let mut target = FakeInsertion {
+            ticks: Some(0),
+            state_on_tick: Some((4, state)),
+            ..insertion()
+        };
+        let InsertionOutcome::Blocked(reason) =
+            insert_text(&mut platform, &mut target, &"window", "secret")
+        else {
+            panic!("expected blocked delivery for {state:?}");
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(target.posts, 0);
+        assert_eq!(platform.stage_calls, 1);
+        assert_eq!(platform.restore_count, 1);
+        assert_eq!(platform.clipboard, "old");
+    }
 }
 
 #[test]
@@ -310,6 +384,25 @@ fn manual_copy_fallback_is_explicit_and_platform_facilities_select_by_desktop() 
     let mut platform = Mock::default();
     copy_manually(&mut platform, "Sample").unwrap();
     assert_eq!(platform.clipboard, "Sample");
+    assert_eq!(platform.copy_calls, 1);
+    assert_eq!(platform.stage_calls, 0);
+    assert_eq!(
+        Blocked::ProtectedDestination.fallback(),
+        Fallback::SelectTextManually
+    );
+    assert_eq!(
+        Blocked::Unsupported.fallback(),
+        Fallback::SelectTextManually
+    );
+    assert_eq!(
+        DestinationState::Unavailable.ensure_ready(),
+        Err(Blocked::Unsupported)
+    );
+    assert_eq!(
+        DestinationState::Protected.ensure_ready(),
+        Err(Blocked::ProtectedDestination)
+    );
+    assert_eq!(DestinationState::Ready.ensure_ready(), Ok(()));
     for (desktop, portal, expected) in [
         (
             Desktop::MacOS,
