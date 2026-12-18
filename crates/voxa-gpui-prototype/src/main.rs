@@ -8,6 +8,10 @@ mod desktop;
 #[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
+mod windows;
+#[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prototype-child")) {
         // Exit on EOF if the host disappears without a normal quit.

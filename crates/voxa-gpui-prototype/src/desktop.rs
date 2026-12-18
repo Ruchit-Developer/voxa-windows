@@ -1,4 +1,5 @@
 use crate::process::ChildProcessService;
+use crate::windows::DesktopWindows;
 use gpui::{
     App, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px,
     size,
@@ -9,7 +10,9 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use voxa_core::{ApplicationLifecycle, ReopenAction, lifecycle::Services};
+use voxa_core::{
+    ApplicationLifecycle, ReopenAction, lifecycle::Services, overlay::OverlayCapabilities,
+};
 
 use crate::{
     bridge::AppBridge,
@@ -18,7 +21,7 @@ use crate::{
 
 actions!(voxa, [Quit]);
 
-fn open(cx: &mut App, bridge: &AppBridge) {
+fn open(cx: &mut App, bridge: &AppBridge, windows: &RefCell<DesktopWindows>) {
     let bounds = Bounds::centered(None, size(px(740.), px(570.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -26,28 +29,37 @@ fn open(cx: &mut App, bridge: &AppBridge) {
         ..Default::default()
     };
     let bridge = bridge.clone();
-    if cx
-        .open_window(options, move |window, cx| {
-            window.set_window_title("Voxa");
-            cx.new(|cx| Dashboard::new(bridge, window, cx))
-        })
-        .is_err()
-    {
-        eprintln!("Voxa could not open a GPUI window.");
-        cx.quit();
-    } else {
-        cx.activate(true);
+    match cx.open_window(options, move |window, cx| {
+        window.set_window_title("Voxa");
+        cx.new(|cx| Dashboard::new(bridge, window, cx))
+    }) {
+        Ok(handle) => {
+            windows.borrow_mut().set_dashboard(handle.into());
+            cx.activate(true);
+        }
+        Err(_) => {
+            eprintln!("Voxa could not open a GPUI window.");
+            cx.quit();
+        }
     }
 }
 
-fn reopen(cx: &mut App, lifecycle: &RefCell<ApplicationLifecycle>, bridge: &AppBridge) {
+fn reopen(
+    cx: &mut App,
+    lifecycle: &RefCell<ApplicationLifecycle>,
+    bridge: &AppBridge,
+    windows: &RefCell<DesktopWindows>,
+) {
     let action = lifecycle.borrow_mut().reopen_window();
     match action {
-        ReopenAction::CreateWindow => open(cx, bridge),
+        ReopenAction::CreateWindow => open(cx, bridge, windows),
         ReopenAction::FocusExisting => {
-            if let Some(handle) = cx.windows().first() {
+            let dashboard = windows.borrow().dashboard();
+            if let Some(handle) = dashboard.filter(|handle| cx.windows().contains(handle)) {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                 cx.activate(true);
+            } else {
+                open(cx, bridge, windows);
             }
         }
         ReopenAction::Ignore => {}
@@ -74,17 +86,29 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // GPUI 0.2.2 maps WindowKind::PopUp to NSWindowStyleMaskNonactivatingPanel on
+    // macOS and supports choosing a display and window bounds.
+    let windows = Rc::new(RefCell::new(DesktopWindows::new(
+        OverlayCapabilities::non_activating(),
+    )));
     let app = Application::new();
     let owner = lifecycle.clone();
     let reopen_bridge = bridge.clone();
-    app.on_reopen(move |cx| reopen(cx, &owner, &reopen_bridge));
+    let owner_windows = windows.clone();
+    app.on_reopen(move |cx| reopen(cx, &owner, &reopen_bridge, &owner_windows));
     app.run(move |cx| {
         navigation::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let owner = lifecycle.clone();
         cx.on_window_closed(move |cx| {
-            if cx.windows().is_empty() {
+            // The overlay is not the dashboard. Only closing the last
+            // dashboard window marks the lifecycle window as closed.
+            let dashboard_open = cx
+                .windows()
+                .iter()
+                .any(|handle| handle.downcast::<Dashboard>().is_some());
+            if !dashboard_open {
                 owner.borrow_mut().close_window();
             }
         })
@@ -102,7 +126,7 @@ pub fn run() -> ExitCode {
             })
         })
         .detach();
-        open(cx, &bridge);
+        open(cx, &bridge, &windows);
     });
     ExitCode::SUCCESS
 }

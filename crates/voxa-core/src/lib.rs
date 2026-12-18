@@ -4,6 +4,7 @@ mod command;
 pub mod dispatch;
 mod event;
 pub mod lifecycle;
+pub mod overlay;
 pub mod snapshot;
 mod state;
 pub mod trigger;
