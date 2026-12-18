@@ -19,7 +19,13 @@ impl SessionId {
     }
 }
 
-/// The recording lifecycle.
+/// The dictation lifecycle for one recording session.
+///
+/// A session advances through [`RecordingState::Recording`],
+/// [`RecordingState::Finalizing`], [`RecordingState::Inferring`] and
+/// [`RecordingState::Delivering`] before returning to [`RecordingState::Idle`].
+/// Failure or cancellation from any active phase is terminal for that session:
+/// it returns to idle and, for a failure, retains the typed error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecordingState {
     /// No recording or pending result is active.
@@ -27,8 +33,12 @@ pub enum RecordingState {
     Idle,
     /// Audio capture is active for the given session.
     Recording { session: SessionId },
-    /// Capture stopped and the final result for the session is pending.
+    /// Capture stopped and audio finalization or handoff is pending.
     Finalizing { session: SessionId },
+    /// Audio was finalized and the final transcription result is pending.
+    Inferring { session: SessionId },
+    /// A final transcript was accepted and delivery is pending.
+    Delivering { session: SessionId },
 }
 
 impl RecordingState {
@@ -36,7 +46,10 @@ impl RecordingState {
     pub const fn session(self) -> Option<SessionId> {
         match self {
             Self::Idle => None,
-            Self::Recording { session } | Self::Finalizing { session } => Some(session),
+            Self::Recording { session }
+            | Self::Finalizing { session }
+            | Self::Inferring { session }
+            | Self::Delivering { session } => Some(session),
         }
     }
 }
@@ -182,42 +195,62 @@ impl AppState {
         Ok(session)
     }
 
-    /// Marks the active recording as stopped and awaiting its final result.
+    /// Marks the active recording as stopped and awaiting audio finalization.
+    ///
+    /// Stopping is accepted exactly once while capture is active. A duplicate
+    /// stop in any later phase is rejected without changing state.
     pub fn stop_recording(&mut self, session: SessionId) -> Result<(), StateError> {
-        self.require_active(session)?;
-        if !matches!(self.recording, RecordingState::Recording { .. }) {
-            return Err(StateError::InvalidTransition {
-                session,
-                state: self.recording,
-            });
-        }
+        self.require_phase(session, |state| {
+            matches!(state, RecordingState::Recording { .. })
+        })?;
         self.recording = RecordingState::Finalizing { session };
         Ok(())
     }
 
-    /// Completes the finalizing session and returns to idle.
-    pub fn complete_recording(&mut self, session: SessionId) -> Result<(), StateError> {
-        self.require_active(session)?;
-        if !matches!(self.recording, RecordingState::Finalizing { .. }) {
-            return Err(StateError::InvalidTransition {
-                session,
-                state: self.recording,
-            });
-        }
+    /// Marks finalized capture as handed off and awaiting inference.
+    pub fn begin_inference(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_phase(session, |state| {
+            matches!(state, RecordingState::Finalizing { .. })
+        })?;
+        self.recording = RecordingState::Inferring { session };
+        Ok(())
+    }
+
+    /// Marks a final transcript as accepted and awaiting delivery.
+    pub fn begin_delivery(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_phase(session, |state| {
+            matches!(state, RecordingState::Inferring { .. })
+        })?;
+        self.recording = RecordingState::Delivering { session };
+        Ok(())
+    }
+
+    /// Completes a delivery and returns the session to idle.
+    pub fn complete_delivery(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.require_phase(session, |state| {
+            matches!(state, RecordingState::Delivering { .. })
+        })?;
         self.recording = RecordingState::Idle;
+        self.last_preview = None;
         self.error = None;
         Ok(())
     }
 
-    /// Cancels an active recording or finalization and returns to idle.
+    /// Completes the session after delivery. Alias for [`Self::complete_delivery`].
+    pub fn complete_recording(&mut self, session: SessionId) -> Result<(), StateError> {
+        self.complete_delivery(session)
+    }
+
+    /// Cancels an active recording at any phase and returns to idle.
     pub fn cancel_recording(&mut self, session: SessionId) -> Result<(), StateError> {
         self.require_active(session)?;
         self.recording = RecordingState::Idle;
+        self.last_preview = None;
         self.error = None;
         Ok(())
     }
 
-    /// Fails an active recording or finalization and records a typed error.
+    /// Fails an active recording at any phase and records a typed error.
     pub fn fail_recording(
         &mut self,
         session: SessionId,
@@ -225,6 +258,7 @@ impl AppState {
     ) -> Result<(), StateError> {
         self.require_active(session)?;
         self.recording = RecordingState::Idle;
+        self.last_preview = None;
         self.error = Some(error);
         Ok(())
     }
@@ -300,6 +334,21 @@ impl AppState {
             Some(active) if active == received => Ok(()),
             active => Err(StateError::StaleSession { active, received }),
         }
+    }
+
+    fn require_phase(
+        &self,
+        received: SessionId,
+        allowed: impl FnOnce(RecordingState) -> bool,
+    ) -> Result<(), StateError> {
+        self.require_active(received)?;
+        if !allowed(self.recording) {
+            return Err(StateError::InvalidTransition {
+                session: received,
+                state: self.recording,
+            });
+        }
+        Ok(())
     }
 }
 
