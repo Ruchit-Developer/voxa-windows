@@ -1377,6 +1377,38 @@ fn cancellation_wins_over_an_unconsumed_final() {
 }
 
 #[test]
+fn idle_unload_clears_ready_model_without_forging_a_request() {
+    let mock = mock();
+    let load = mock.client.load_model(parakeet(), Some(5)).unwrap();
+    let load_id = load.request_id();
+    mock.events
+        .send(ReadStep::Event(Event::ModelReady {
+            request_id: load_id,
+            model: parakeet(),
+            audio: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    load.wait().unwrap();
+    assert_eq!(mock.client.loaded_model(), Some(parakeet()));
+    assert_eq!(mock.client.restore_target(), Some((parakeet(), Some(5))));
+    mock.events
+        .send(ReadStep::Event(Event::ModelUnloaded {
+            request_id: RequestId::IDLE_UNLOAD,
+        }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_eq!(mock.client.loaded_model(), None);
+    assert_eq!(mock.client.restore_target(), None);
+    assert_eq!(mock.client.pending_requests(), 0);
+    assert_eq!(
+        mock.client.take_unmatched_events(),
+        [Event::ModelUnloaded {
+            request_id: RequestId::IDLE_UNLOAD
+        }]
+    );
+}
+
+#[test]
 fn stale_model_replies_and_busy_replacement_do_not_change_recovery() {
     let mock = mock();
     let initial = mock.client.load_model(parakeet(), Some(5)).unwrap();

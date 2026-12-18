@@ -123,11 +123,9 @@ fn parse_args() -> Result<Invocation, ()> {
 }
 
 fn serve_stdio() -> Result<(), WorkerError> {
-    let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut input = stdin.lock();
     let mut output = stdout.lock();
-    voxa_speech::serve(&mut input, &mut output)
+    voxa_speech::serve_owned(std::io::stdin(), &mut output)
 }
 
 #[cfg(feature = "parakeet")]
@@ -135,12 +133,10 @@ fn serve_parakeet_stdio(
     models_dir: Option<PathBuf>,
     backend: BackendPreference,
 ) -> Result<(), WorkerError> {
-    let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut input = stdin.lock();
     let mut output = stdout.lock();
-    voxa_speech::serve_parakeet_with_preference(
-        &mut input,
+    voxa_speech::serve_parakeet_owned_with_preference(
+        std::io::stdin(),
         &mut output,
         models_dir.as_deref(),
         backend,

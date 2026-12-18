@@ -4,13 +4,16 @@
 mod common;
 use common::handshaken_worker;
 use std::{
-    io::{BufReader, Write},
+    collections::VecDeque,
+    io::{self, BufReader, Cursor, Read, Write},
     process::{Command as Process, Stdio},
     thread,
     time::Duration,
 };
+use voxa_speech::Worker;
 #[cfg(unix)]
 use voxa_speech_client::{ClientError, PipeReader, PipeWriter, SpeechClient};
+use voxa_speech_engine::MockEngine;
 use voxa_speech_protocol::{
     AudioFormat, ClientHello, Command, Event, Handshake, LanguageHint, ModelSpec,
     RecognitionOptions, RequestId,
@@ -30,6 +33,207 @@ fn timeout() -> ! {
 
 fn id(value: u64) -> RequestId {
     RequestId::new(value).unwrap()
+}
+
+struct TimedReader {
+    segments: VecDeque<(Duration, Vec<u8>)>,
+    current: Cursor<Vec<u8>>,
+}
+
+impl TimedReader {
+    fn new(segments: Vec<(Duration, Vec<u8>)>) -> Self {
+        Self {
+            segments: segments.into(),
+            current: Cursor::new(Vec::new()),
+        }
+    }
+}
+
+impl Read for TimedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.current.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            let Some((delay, bytes)) = self.segments.pop_front() else {
+                return Ok(0);
+            };
+            thread::sleep(delay);
+            self.current = Cursor::new(bytes);
+        }
+    }
+}
+
+fn rendered_events(output: &[u8]) -> Vec<Event> {
+    let mut cursor = output;
+    assert!(read_worker_hello(&mut cursor).unwrap().is_some());
+    let mut events = Vec::new();
+    while let Some(event) = read_event(&mut cursor).unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+fn hello_and_load(load_id: RequestId, minutes: Option<u16>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_client_hello(&mut bytes, &ClientHello::new("idle-test").unwrap()).unwrap();
+    write_command(
+        &mut bytes,
+        &Command::LoadModel {
+            request_id: load_id,
+            model: parakeet(),
+            unload_after_minutes: minutes,
+        },
+    )
+    .unwrap();
+    bytes
+}
+
+#[test]
+fn idle_timeout_unloads_ready_model_and_keeps_protocol_responsive() {
+    let timed = hello_and_load(id(1), Some(1));
+    let mut ping = Vec::new();
+    write_command(&mut ping, &Command::Ping { request_id: id(2) }).unwrap();
+    let reader = TimedReader::new(vec![
+        (Duration::ZERO, timed),
+        (Duration::from_millis(140), ping),
+    ]);
+    let mut worker = Worker::new(MockEngine::new()).with_idle_minute(Duration::from_millis(60));
+    let mut output = Vec::new();
+    worker.serve_owned(reader, &mut output).unwrap();
+    assert_eq!(worker.model_state(), &voxa_speech::ModelState::Unloaded);
+    let events = rendered_events(&output);
+    assert_eq!(
+        events,
+        [
+            Event::ModelLoading {
+                request_id: id(1),
+                model: parakeet(),
+            },
+            Event::ModelReady {
+                request_id: id(1),
+                model: parakeet(),
+                audio: AudioFormat::CANONICAL,
+            },
+            Event::ModelUnloaded {
+                request_id: RequestId::IDLE_UNLOAD,
+            },
+            Event::Pong { request_id: id(2) },
+        ]
+    );
+}
+
+#[test]
+fn active_session_prevents_premature_idle_unload() {
+    let mut timed = hello_and_load(id(1), Some(1));
+    write_command(
+        &mut timed,
+        &Command::BeginAudio {
+            request_id: id(2),
+            model: parakeet(),
+            session_id: 7,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        },
+    )
+    .unwrap();
+    write_audio(&mut timed, id(2), 1, &[0; 160]).unwrap();
+    let mut end = Vec::new();
+    write_command(
+        &mut end,
+        &Command::EndAudio {
+            request_id: id(2),
+            last_sequence: 1,
+        },
+    )
+    .unwrap();
+    let reader = TimedReader::new(vec![
+        (Duration::ZERO, timed),
+        (Duration::from_millis(140), end),
+        (Duration::from_millis(140), Vec::new()),
+    ]);
+    let mut worker = Worker::new(MockEngine::new()).with_idle_minute(Duration::from_millis(60));
+    let mut output = Vec::new();
+    worker.serve_owned(reader, &mut output).unwrap();
+    let events = rendered_events(&output);
+    let final_index = events
+        .iter()
+        .position(|event| matches!(event, Event::Final { request_id, .. } if *request_id == id(2)))
+        .expect("final transcription missing");
+    let unload_index = events
+        .iter()
+        .position(|event| {
+            *event
+                == Event::ModelUnloaded {
+                    request_id: RequestId::IDLE_UNLOAD,
+                }
+        })
+        .expect("post-session idle unload missing");
+    assert!(
+        unload_index > final_index,
+        "active session unloaded early: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::ModelUnloaded { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn replacement_model_restarts_idle_timer_for_new_target() {
+    let first = hello_and_load(id(1), Some(1));
+    let mut second = Vec::new();
+    write_command(
+        &mut second,
+        &Command::LoadModel {
+            request_id: id(2),
+            model: ModelSpec::WhisperBase,
+            unload_after_minutes: Some(1),
+        },
+    )
+    .unwrap();
+    let mut ping = Vec::new();
+    write_command(&mut ping, &Command::Ping { request_id: id(3) }).unwrap();
+    let reader = TimedReader::new(vec![
+        (Duration::ZERO, first),
+        (Duration::from_millis(30), second),
+        (Duration::from_millis(170), ping),
+    ]);
+    let mut worker = Worker::new(MockEngine::new()).with_idle_minute(Duration::from_millis(80));
+    let mut output = Vec::new();
+    worker.serve_owned(reader, &mut output).unwrap();
+    let events = rendered_events(&output);
+    assert_eq!(
+        events,
+        [
+            Event::ModelLoading {
+                request_id: id(1),
+                model: parakeet(),
+            },
+            Event::ModelReady {
+                request_id: id(1),
+                model: parakeet(),
+                audio: AudioFormat::CANONICAL,
+            },
+            Event::ModelLoading {
+                request_id: id(2),
+                model: ModelSpec::WhisperBase,
+            },
+            Event::ModelReady {
+                request_id: id(2),
+                model: ModelSpec::WhisperBase,
+                audio: AudioFormat::CANONICAL,
+            },
+            Event::ModelUnloaded {
+                request_id: RequestId::IDLE_UNLOAD,
+            },
+            Event::Pong { request_id: id(3) },
+        ]
+    );
 }
 
 fn parakeet() -> ModelSpec {

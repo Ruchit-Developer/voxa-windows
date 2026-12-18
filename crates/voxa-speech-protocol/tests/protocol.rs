@@ -409,11 +409,16 @@ fn request_ids_are_nonzero_monotonic_and_never_reused() {
         RequestId::new(u64::MAX).unwrap().next(),
         Err(ProtocolError::RequestIdsExhausted)
     );
+    assert_eq!(
+        RequestId::new(RequestId::IDLE_UNLOAD.get()),
+        Ok(RequestId::IDLE_UNLOAD)
+    );
     let mut ids = RequestIdAllocator::default();
     let first = ids.allocate().unwrap();
     let second = ids.allocate().unwrap();
     assert_eq!((first.get(), second.get()), (1, 2));
     assert!(second > first);
+    assert_eq!(RequestId::IDLE_UNLOAD.get(), u64::MAX);
 
     let command = Command::Cancel { request_id: first };
     assert_eq!(
