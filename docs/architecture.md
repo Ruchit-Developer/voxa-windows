@@ -77,6 +77,8 @@ The state owner publishes a `UiSnapshot` through `snapshot::SnapshotPublisher` a
 
 Snapshots exclude transcript text and audio. They describe current state and cannot serve as a queue for actions such as text delivery.
 
+The opt-in macOS GPUI prototype connects to this contract through [`bridge.rs`](../crates/voxa-gpui-prototype/src/bridge.rs). Typed GPUI actions map to `AppCommand` values sent with nonblocking `try_send`; full or disconnected channels return a typed result to the view. An `AppOwner` runs the state owner on a dedicated thread, publishes after every applied command and is injectable for deterministic GPUI tests. Each view owns a foreground subscription task that receives the latest snapshot immediately, coalesces rapid changes into `cx.notify()`, and unregisters its wait when dropped. Closing the publisher sends a final disconnected update and closes the task; new windows subscribe to the same bridge and receive current state.
+
 ### Background work
 
 Keep the `Task` returned by `task::background_task` with the core owner. Submit its one-shot job to a bounded service executor. The executor schedules work and signals the owner when the job finishes. If submission fails, drop the job so the owner can observe `WorkerStopped`.

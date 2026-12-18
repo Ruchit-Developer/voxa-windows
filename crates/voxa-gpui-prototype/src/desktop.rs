@@ -11,21 +11,25 @@ use std::{
 };
 use voxa_core::{ApplicationLifecycle, ReopenAction, lifecycle::Services};
 
-use crate::navigation::{self, Dashboard};
+use crate::{
+    bridge::AppBridge,
+    navigation::{self, Dashboard},
+};
 
 actions!(voxa, [Quit]);
 
-fn open(cx: &mut App) {
+fn open(cx: &mut App, bridge: &AppBridge) {
     let bounds = Bounds::centered(None, size(px(740.), px(570.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(620.), px(530.))),
         ..Default::default()
     };
+    let bridge = bridge.clone();
     if cx
-        .open_window(options, |window, cx| {
+        .open_window(options, move |window, cx| {
             window.set_window_title("Voxa");
-            cx.new(|cx| Dashboard::new(window, cx))
+            cx.new(|cx| Dashboard::new(bridge, window, cx))
         })
         .is_err()
     {
@@ -36,10 +40,10 @@ fn open(cx: &mut App) {
     }
 }
 
-fn reopen(cx: &mut App, lifecycle: &RefCell<ApplicationLifecycle>) {
+fn reopen(cx: &mut App, lifecycle: &RefCell<ApplicationLifecycle>, bridge: &AppBridge) {
     let action = lifecycle.borrow_mut().reopen_window();
     match action {
-        ReopenAction::CreateWindow => open(cx),
+        ReopenAction::CreateWindow => open(cx, bridge),
         ReopenAction::FocusExisting => {
             if let Some(handle) = cx.windows().first() {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -63,9 +67,17 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let lifecycle = Rc::new(RefCell::new(ApplicationLifecycle::new(services)));
+    let bridge = match AppBridge::spawn() {
+        Ok(bridge) => bridge,
+        Err(_) => {
+            eprintln!("Voxa could not start the application core.");
+            return ExitCode::FAILURE;
+        }
+    };
     let app = Application::new();
     let owner = lifecycle.clone();
-    app.on_reopen(move |cx| reopen(cx, &owner));
+    let reopen_bridge = bridge.clone();
+    app.on_reopen(move |cx| reopen(cx, &owner, &reopen_bridge));
     app.run(move |cx| {
         navigation::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -90,7 +102,7 @@ pub fn run() -> ExitCode {
             })
         })
         .detach();
-        open(cx);
+        open(cx, &bridge);
     });
     ExitCode::SUCCESS
 }

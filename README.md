@@ -24,6 +24,8 @@ Run `cargo run --locked -p voxa-gpui-prototype` to open a separate native window
 
 Click a sidebar entry or use Command-1 through Command-9, Command-0 for Output, Command-J for Meetings or Command-comma for Settings. Recording and Settings have sample switches. Use Tab or Shift-Tab to change focus and Space to toggle. Switching sections retains each draft and restores focus. Closing the window discards the drafts. These controls have no effect on actual preferences or playback. The other sections are navigation previews.
 
+The Home panel shows the live application-core status and buttons for recording, live transcription, model selection and loading, and idle unload. Typed GPUI actions dispatch to an application state owner running on a background thread, which publishes snapshots back to every open window. Reopening the window restores the current core state; closing one window drops only its subscription. The prototype still uses no microphone, model files or speech IPC.
+
 ## Daily use
 
 | Shortcut | Action |
@@ -280,7 +282,7 @@ cargo test --locked --workspace
 
 `rustfmt.toml` pins formatting to the 2024 edition. Formatting works on every platform; the Clippy and workspace test commands in this script require macOS and CMake in this checkout because the root legacy desktop has native targets. On other platforms, use the shared-crate checks below.
 
-Run `cargo test --locked -p voxa-core -p voxa-gpui-prototype` to check the core lifecycle, prototype child cleanup and, on macOS, dashboard shortcuts, focus and unsaved drafts. Run `cargo test --locked -p voxa-core --test triggers` to exercise push-to-talk, tap, double-tap and hands-free toggle routing, including short taps, repeated toggles and long recordings with simulated input. Run `cargo test --locked -p voxa-audio --test triggers` to route the same trigger actions into the main-process audio recorder with the deterministic test-signal backend. On macOS with a real microphone and `ffmpeg`, run `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` after granting microphone access to the terminal or test runner; set `VOXA_TEST_MIC_INPUT` to choose another AVFoundation input if device `:0` is not the desired microphone.
+Run `cargo test --locked -p voxa-core -p voxa-gpui-prototype` to check the core lifecycle, prototype child cleanup and, on macOS, dashboard shortcuts, focus, unsaved drafts, typed actions and snapshot subscriptions. Run `cargo test --locked -p voxa-core --test triggers` to exercise push-to-talk, tap, double-tap and hands-free toggle routing, including short taps, repeated toggles and long recordings with simulated input. Run `cargo test --locked -p voxa-audio --test triggers` to route the same trigger actions into the main-process audio recorder with the deterministic test-signal backend. On macOS with a real microphone and `ffmpeg`, run `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` after granting microphone access to the terminal or test runner; set `VOXA_TEST_MIC_INPUT` to choose another AVFoundation input if device `:0` is not the desired microphone.
 
 The shared `voxa-core` and `voxa-audio` crates have no native dependencies. On Linux or Windows, run `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio`; the macOS app and bundle still require Xcode and `./build.sh`.
 
