@@ -121,11 +121,13 @@ REQUIRED_MEMBERS = {
     "crates/voxa-platform-windows",
     "crates/voxa-speech",
     "crates/voxa-speech-client",
+    "crates/voxa-speech-engine",
     "crates/voxa-speech-protocol",
     "crates/voxa-speech-transport",
 }
 SHARED = {
     "voxa-speech-client",
+    "voxa-speech-engine",
     "voxa-speech-protocol",
     "voxa-speech-transport",
     "anyhow",
@@ -144,7 +146,7 @@ SHARED = {
     "voxa-platform",
     "voxa-platform-macos",
 }
-ROOT_DEPS = SHARED - {"voxa-speech-client", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
 MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
@@ -333,8 +335,12 @@ transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--pref
 assert transport == protocol | {"voxa-speech-transport"}, transport
 client = packages(tree("-p", "voxa-speech-client", "-e", "normal", "--prefix", "none"))
 assert client == transport | {"voxa-speech-client"}, client
+engine = packages(tree("-p", "voxa-speech-engine", "-e", "normal", "--prefix", "none"))
+assert engine == {"voxa-speech-engine"}, engine
+speech = packages(tree("-p", "voxa-speech", "-e", "normal", "--prefix", "none"))
+assert speech == transport | {"voxa-speech", "voxa-speech-engine"}, speech
 
-for crate in ("voxa-platform", "voxa-speech"):
+for crate in ("voxa-platform",):
     output = tree("-p", crate, "-e", "normal", "--prefix", "none")
     assert packages(output) == {crate}, output
 

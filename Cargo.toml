@@ -8,6 +8,7 @@ members = [
     "crates/voxa-platform-linux",
     "crates/voxa-speech",
     "crates/voxa-speech-client",
+    "crates/voxa-speech-engine",
     "crates/voxa-speech-protocol",
     "crates/voxa-speech-transport",
 ]
@@ -18,6 +19,7 @@ resolver = "3"
 voxa-speech-protocol = { path = "crates/voxa-speech-protocol" }
 voxa-speech-client = { path = "crates/voxa-speech-client" }
 voxa-speech-transport = { path = "crates/voxa-speech-transport" }
+voxa-speech-engine = { path = "crates/voxa-speech-engine" }
 voxa-platform = { path = "crates/voxa-platform" }
 voxa-platform-macos = { path = "crates/voxa-platform-macos" }
 anyhow = "1"
