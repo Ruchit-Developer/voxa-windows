@@ -17,6 +17,11 @@
 //! list, a disconnected explicit device stays selected but unavailable instead
 //! of silently falling back, and [`start_capture_selected`] refuses it until it
 //! reconnects or the user chooses another input.
+//!
+//! [`AudioRecorder`] keeps microphone ownership in the main process. It starts
+//! one identified [`Recording`] at a time, rejects stale stop or cancel
+//! requests, releases the input on every failure path and returns each session
+//! its own bounded frame stream.
 
 #![forbid(unsafe_code)]
 
@@ -26,12 +31,17 @@ pub use devices::{
     InputSelector, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES, MAX_INPUT_DEVICES, TestInputDevices,
 };
 
+mod session;
+pub use session::{
+    AudioRecorder, DEFAULT_RECORDING_QUEUE, RecorderState, Recording, RecordingId, SessionError,
+};
+
 use std::{
     fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -275,6 +285,13 @@ impl CaptureSink {
     pub fn overflowed(&self) -> u64 {
         self.overflowed.load(Ordering::Relaxed)
     }
+
+    /// Shared overflow counter that stays readable after the capture session
+    /// ends and drops this sink. Each recording keeps one handle so callers can
+    /// report loss after the input is released.
+    pub fn overflow_handle(&self) -> Arc<AtomicU64> {
+        self.overflowed.clone()
+    }
 }
 
 /// Consumer side of a bounded capture queue.
@@ -299,6 +316,18 @@ impl CaptureReceiver {
 
     pub fn try_recv(&self) -> Option<CaptureFrame> {
         self.receiver.try_recv().ok()
+    }
+
+    /// Try to receive without waiting. `Ok(None)` means the queue is empty but
+    /// the producer may still be running. A disconnected producer is reported
+    /// as [`CaptureError::HardwareUnavailable`] so session owners can
+    /// distinguish "nothing yet" from "capture ended".
+    pub fn try_recv_status(&self) -> Result<Option<CaptureFrame>, CaptureError> {
+        match self.receiver.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(CaptureError::HardwareUnavailable),
+        }
     }
 }
 
@@ -337,6 +366,15 @@ impl CaptureSession {
     /// True after `stop` has been requested.
     pub fn is_stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// True once the backend thread has exited, either because capture was
+    /// stopped, the device failed or a finite source reached its end.
+    pub fn is_finished(&self) -> bool {
+        match &self.thread {
+            Some(thread) => thread.is_finished(),
+            None => true,
+        }
     }
 }
 
@@ -503,6 +541,12 @@ impl TestSignalBackend {
     pub fn unavailable(mut self) -> Self {
         self.available = false;
         self
+    }
+
+    /// Change availability after construction, for example to simulate a
+    /// device that disappears and returns between sessions.
+    pub fn set_available(&mut self, available: bool) {
+        self.available = available;
     }
 
     /// Adjust the test signal interval between callbacks.
