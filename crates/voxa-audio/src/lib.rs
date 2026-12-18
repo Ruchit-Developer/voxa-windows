@@ -24,6 +24,12 @@
 //! one identified [`Recording`] at a time, rejects stale stop or cancel
 //! requests, releases the input on every failure path and returns each session
 //! its own bounded frame stream.
+//!
+//! [`PcmNormalizer`] converts supported input channel layouts, sample formats
+//! and sample rates (including 44.1 kHz and 48 kHz device audio) into the
+//! canonical mono 16 kHz signed 16-bit PCM [`Frame`] format negotiated with
+//! the speech worker, preserving duration and continuity across arbitrary input
+//! chunk boundaries.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +37,12 @@ mod devices;
 pub use devices::{
     InputDevice, InputDeviceId, InputDeviceProvider, InputSelection, InputSelectionStatus,
     InputSelector, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES, MAX_INPUT_DEVICES, TestInputDevices,
+};
+
+mod normalize;
+pub use normalize::{
+    MAX_INPUT_CHANNELS, MAX_INPUT_SAMPLE_RATE_HZ, MIN_INPUT_SAMPLE_RATE_HZ, NormalizeReport,
+    PcmFormat, PcmNormalizer, SampleFormat,
 };
 
 mod session;

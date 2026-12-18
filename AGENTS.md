@@ -49,6 +49,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | --- | --- |
 | Portable session state, commands, tasks and lifecycle | [voxa-core](crates/voxa-core/src/lib.rs) |
 | Portable microphone capture contract, input devices and test signal | [voxa-audio](crates/voxa-audio/src/lib.rs), [devices](crates/voxa-audio/src/devices.rs), [capture tests](crates/voxa-audio/tests/capture.rs), [device tests](crates/voxa-audio/tests/devices.rs) |
+| PCM normalization, channel downmix and resampling | [normalize.rs](crates/voxa-audio/src/normalize.rs), [normalize tests](crates/voxa-audio/tests/normalize.rs) |
 | Main-process recording session ownership and lifecycle | [session](crates/voxa-audio/src/session.rs), [session tests](crates/voxa-audio/tests/sessions.rs) |
 | Platform contracts and capability probes | [voxa-platform](crates/voxa-platform/src/lib.rs), [mock tests](crates/voxa-platform/tests/platform.rs) |
 | Push-to-talk and hands-free triggers | [trigger.rs](crates/voxa-core/src/trigger.rs), [trigger tests](crates/voxa-core/tests/triggers.rs), [audio trigger tests](crates/voxa-audio/tests/triggers.rs), [hardware test](crates/voxa-audio/src/session/hardware.rs) |
@@ -105,6 +106,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Change | Checks from the repository root |
 | --- | --- |
 | Rust logic | `cargo test --locked` and focused regression tests |
+| PCM normalization and resampling | `cargo test --locked -p voxa-audio --test normalize` |
 | Push-to-talk and hands-free triggers | `cargo test --locked -p voxa-core --test triggers` and `cargo test --locked -p voxa-audio --test triggers`; hardware: `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` |
 | Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
