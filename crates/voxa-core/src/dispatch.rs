@@ -94,6 +94,19 @@ impl CommandReceiver {
         state: &mut AppState,
         route: impl FnOnce(CommandOutcome, &AppState),
     ) -> Option<Result<(), CommandError>> {
+        self.dispatch_next_with(state, |state, command| state.apply_command(command), route)
+    }
+
+    /// Like [`Self::dispatch_next`], but lets the core owner route accepted
+    /// commands through a session-scoped workflow such as
+    /// `TranscriptWorkflow` before publishing state. The apply callback runs
+    /// exactly once for the dequeued command.
+    pub fn dispatch_next_with(
+        &mut self,
+        state: &mut AppState,
+        mut apply: impl FnMut(&mut AppState, AppCommand) -> Result<CommandOutcome, CommandError>,
+        route: impl FnOnce(CommandOutcome, &AppState),
+    ) -> Option<Result<(), CommandError>> {
         let command = loop {
             if self.pending.is_none() {
                 match self.receiver.recv().ok()? {
@@ -125,10 +138,6 @@ impl CommandReceiver {
                 break command;
             }
         };
-        Some(
-            state
-                .apply_command(command)
-                .map(|outcome| route(outcome, state)),
-        )
+        Some(apply(state, command).map(|outcome| route(outcome, state)))
     }
 }

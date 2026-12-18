@@ -2,9 +2,17 @@
 mod process;
 // Opt-in lifecycle host. The legacy dictation app remains the default.
 #[cfg(target_os = "macos")]
+mod bridge;
+#[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
 mod navigation;
+#[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
+mod preview;
+#[cfg(target_os = "macos")]
+mod windows;
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prototype-child")) {
