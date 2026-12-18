@@ -16,6 +16,7 @@ pub use state::{
 };
 
 /// One mono 16 kHz PCM chunk passed between capture, import and transcription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
     pub data: [i16; 640],
     /// Valid sample count in `data`; always <= `data.len()`.

@@ -48,6 +48,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Area | Read first |
 | --- | --- |
 | Portable session state, commands, tasks and lifecycle | [voxa-core](crates/voxa-core/src/lib.rs) |
+| Portable microphone capture contract and test signal | [voxa-audio](crates/voxa-audio/src/lib.rs), [capture tests](crates/voxa-audio/tests/capture.rs) |
 | Platform contracts and capability probes | [voxa-platform](crates/voxa-platform/src/lib.rs), [mock tests](crates/voxa-platform/tests/platform.rs) |
 | Session, audio handoff and UI events | [main.rs](src/main.rs), [indicator.rs](src/indicator.rs), [mac.m](src/mac.m) |
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
@@ -67,7 +68,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Speech client and mock transport tests | [client](crates/voxa-speech-client/src/lib.rs), [tests](crates/voxa-speech-client/tests/mock_transport.rs) |
 | Speech worker supervisor | [supervisor](crates/voxa-speech-client/src/supervisor.rs), [supervisor tests](crates/voxa-speech/tests/supervisor.rs) |
 | Speech worker entry point and protocol handler | [main.rs](crates/voxa-speech/src/main.rs), [lib.rs](crates/voxa-speech/src/lib.rs), [worker tests](crates/voxa-speech/tests/worker.rs) |
-| Worker engine boundary and mock engine | [voxa-speech-engine](crates/voxa-speech-engine/src/lib.rs) |
+| Worker engine interface, capabilities and mock engine | [voxa-speech-engine](crates/voxa-speech-engine/src/lib.rs), [contract tests](crates/voxa-speech-engine/tests/contract.rs) |
 
 When changing a native callback, trace both ends of the Rust FFI boundary. Check ownership, pointer lifetime, thread affinity and what happens if a callback arrives during teardown. Explain safety assumptions next to unsafe code.
 
@@ -101,7 +102,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Change | Checks from the repository root |
 | --- | --- |
 | Rust logic | `cargo test --locked` and focused regression tests |
-| Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform` |
+| Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
 | Workspace dependencies and inference graphs | `python3 tests/dependencies.py` |
 | Recording and inference | `bash tests/dictation.sh` and, after a debug build, `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` |
 | Shortcuts, secure fields, clipboard and replay | `bash tests/delivery.sh` |

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/voxa-audio",
     "crates/voxa-core",
     "crates/voxa-gpui-prototype",
     "crates/voxa-platform",
@@ -16,6 +17,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
+voxa-audio = { path = "crates/voxa-audio" }
 voxa-speech-protocol = { path = "crates/voxa-speech-protocol" }
 voxa-speech-client = { path = "crates/voxa-speech-client" }
 voxa-speech-transport = { path = "crates/voxa-speech-transport" }

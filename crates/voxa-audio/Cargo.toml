@@ -1,0 +1,14 @@
+[package]
+name = "voxa-audio"
+version = "0.1.0"
+edition = "2024"
+description = "Portable microphone capture contract, backend selection and test signal"
+publish = false
+
+[lib]
+name = "voxa_audio"
+path = "src/lib.rs"
+
+[dependencies]
+voxa-core = { workspace = true }
+voxa-platform = { workspace = true }
