@@ -25,8 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 use voxa_speech_protocol::{
-    AudioFormat, ClientHello, Command, Event, Handshake, MAX_CHUNK_SAMPLES, ModelSpec,
-    ProtocolError, RecognitionOptions, RequestId, RequestIdAllocator, ShutdownReason,
+    AudioFormat, ClientHello, Command, Event, Handshake, MAX_AUDIO_CHUNKS, MAX_CHUNK_SAMPLES,
+    ModelSpec, ProtocolError, RecognitionOptions, RequestId, RequestIdAllocator, ShutdownReason,
     TerminalError, WorkerHello,
 };
 use voxa_speech_transport as transport;
@@ -509,8 +509,10 @@ impl SpeechClient {
         self.send_request(|request_id| Command::Ping { request_id })
     }
 
-    /// Begin a streaming transcription attempt. The returned [`AudioSession`]
-    /// waits for `audio_accepted`, sends ordered PCM chunks and ends the stream.
+    /// Begin a batch or streaming transcription attempt. The returned
+    /// [`AudioSession`] waits for `audio_accepted`, accepts either ordered PCM
+    /// chunks or one complete recording and always requires an explicit end
+    /// marker before the worker produces its final response.
     pub fn begin_audio(
         &self,
         model: ModelSpec,
@@ -539,7 +541,47 @@ impl SpeechClient {
             next_sequence: 1,
             accepted: false,
             ended: false,
+            terminal: false,
+            last_preview_sequence: 0,
         })
+    }
+
+    /// Transcribe one complete recording through the normal ordered audio
+    /// protocol. The recording is split into bounded PCM chunks and finished
+    /// with an explicit end marker. Batch-only models emit no previews; a
+    /// successful request completes with exactly one final event.
+    ///
+    /// This blocks until the worker returns a terminal event. The terminal
+    /// event is returned as `Ok(Event::Final { .. })`, `Ok(Event::Cancelled)`
+    /// or `Ok(Event::Error { .. })`; transport and cancellation failures are
+    /// returned as `Err`.
+    pub fn transcribe_recording(
+        &self,
+        model: ModelSpec,
+        session_id: u64,
+        options: RecognitionOptions,
+        samples: &[i16],
+    ) -> Result<Event, ClientError> {
+        let mut audio = self.begin_audio(model, session_id, options)?;
+        audio.wait_accepted()?;
+        audio.finish_recording(samples)?;
+        audio.wait_terminal()
+    }
+
+    /// Complete-recording variant of [`SpeechClient::transcribe_recording`]
+    /// with a caller-provided deadline for the terminal response.
+    pub fn transcribe_recording_timeout(
+        &self,
+        model: ModelSpec,
+        session_id: u64,
+        options: RecognitionOptions,
+        samples: &[i16],
+        timeout: Duration,
+    ) -> Result<Event, ClientError> {
+        let mut audio = self.begin_audio(model, session_id, options)?;
+        audio.wait_accepted()?;
+        audio.finish_recording(samples)?;
+        audio.wait_terminal_timeout(timeout)
     }
 
     /// Send cooperative cancellation for an existing request ID.
@@ -661,6 +703,8 @@ pub struct AudioSession {
     next_sequence: u32,
     accepted: bool,
     ended: bool,
+    terminal: bool,
+    last_preview_sequence: u32,
 }
 
 impl AudioSession {
@@ -695,17 +739,56 @@ impl AudioSession {
                 received: "audio",
             }));
         }
-        if self.ended {
+        if self.ended || self.terminal {
             return Err(ClientError::RequestFinished);
         }
         if samples.is_empty() || samples.len() > MAX_CHUNK_SAMPLES as usize {
             return Err(ClientError::Protocol(ProtocolError::InvalidAudioChunk));
         }
         let sequence = self.next_sequence;
+        if sequence > MAX_AUDIO_CHUNKS {
+            return Err(ClientError::Protocol(ProtocolError::InvalidAudioSequence));
+        }
         self.client
             .write_audio(self.request_id, sequence, samples)?;
-        self.next_sequence += 1;
+        self.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(ClientError::Protocol(ProtocolError::InvalidAudioSequence))?;
         Ok(sequence)
+    }
+
+    /// Send a complete recording as ordered bounded PCM chunks. Empty input
+    /// sends no audio frames; callers still need [`AudioSession::end_audio`] to
+    /// provide the explicit end marker. Returns the number of chunks sent.
+    pub fn send_recording(&mut self, samples: &[i16]) -> Result<u32, ClientError> {
+        if !self.accepted {
+            return Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
+                expected: "audio_accepted",
+                received: "audio",
+            }));
+        }
+        if self.ended || self.terminal {
+            return Err(ClientError::RequestFinished);
+        }
+        let chunks = samples.len().div_ceil(MAX_CHUNK_SAMPLES as usize);
+        let remaining = MAX_AUDIO_CHUNKS as usize - (self.next_sequence as usize - 1);
+        if chunks > remaining {
+            return Err(ClientError::Protocol(ProtocolError::InvalidAudioSequence));
+        }
+        let mut sent = 0u32;
+        for chunk in samples.chunks(MAX_CHUNK_SAMPLES as usize) {
+            self.send_audio(chunk)?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Send a complete recording and then its explicit end marker. Returns the
+    /// number of PCM chunks sent before the end marker.
+    pub fn finish_recording(&mut self, samples: &[i16]) -> Result<u32, ClientError> {
+        let chunks = self.send_recording(samples)?;
+        self.end_audio()?;
+        Ok(chunks)
     }
 
     /// End the chunk stream with the last sent sequence, or zero for an empty
@@ -717,7 +800,7 @@ impl AudioSession {
                 received: "end_audio",
             }));
         }
-        if self.ended {
+        if self.ended || self.terminal {
             return Err(ClientError::RequestFinished);
         }
         let last_sequence = self.next_sequence - 1;
@@ -742,6 +825,9 @@ impl AudioSession {
     }
 
     fn recv_timeout_opt(&mut self, timeout: Option<Duration>) -> Result<Event, ClientError> {
+        if self.terminal {
+            return Err(ClientError::RequestFinished);
+        }
         let delivery = match timeout {
             Some(timeout) => self
                 .receiver
@@ -756,9 +842,27 @@ impl AudioSession {
                 .map_err(|_| ClientError::Disconnected)?,
         };
         match delivery {
-            Delivery::Event(event) => Ok(event),
+            Delivery::Event(event) => self.accept_event(event),
             Delivery::Error(error) => Err(error),
         }
+    }
+
+    /// Validate the worker event stream for this request: previews must carry
+    /// strictly increasing sequence numbers and a terminal event ends the
+    /// session so no later event can be consumed as a second final.
+    fn accept_event(&mut self, event: Event) -> Result<Event, ClientError> {
+        if let Event::Partial { sequence, .. } = &event
+            && *sequence <= self.last_preview_sequence
+        {
+            return Err(ClientError::Protocol(ProtocolError::InvalidPreviewSequence));
+        }
+        if let Event::Partial { sequence, .. } = &event {
+            self.last_preview_sequence = *sequence;
+        }
+        if event.is_terminal() {
+            self.terminal = true;
+        }
+        Ok(event)
     }
 
     /// Wait for the terminal event. Preview and acknowledgement events are

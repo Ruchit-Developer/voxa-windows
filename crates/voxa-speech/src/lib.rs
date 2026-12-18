@@ -123,6 +123,74 @@ impl<E: SpeechEngine> Worker<E> {
         &self.model
     }
 
+    /// Convenience entry point for one complete recording on an already
+    /// handshaken connection. It produces the same `begin_audio`,
+    /// bounded PCM chunks and explicit `end_audio` marker that the speech
+    /// client sends, writing every event produced for the request to `output`.
+    ///
+    /// Empty recordings send zero PCM chunks and still end with
+    /// `last_sequence: 0`. The model must already be ready. If the worker
+    /// rejects the request, no later chunk or end frame is sent.
+    pub fn transcribe_recording(
+        &mut self,
+        request_id: RequestId,
+        model: ModelSpec,
+        session_id: u64,
+        options: voxa_speech_protocol::RecognitionOptions,
+        samples: &[i16],
+        output: &mut impl io::Write,
+    ) -> io::Result<()> {
+        use voxa_speech_protocol::MAX_CHUNK_SAMPLES;
+        self.command(
+            Command::BeginAudio {
+                request_id,
+                model,
+                session_id,
+                format: AudioFormat::CANONICAL,
+                options,
+            },
+            output,
+        )?;
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == request_id)
+        {
+            return Ok(());
+        }
+        let mut last_sequence = 0u32;
+        for chunk in samples.chunks(MAX_CHUNK_SAMPLES as usize) {
+            let Some(next) = last_sequence.checked_add(1) else {
+                return self.terminal(
+                    request_id,
+                    TerminalError::AudioOverflow {
+                        capacity: voxa_speech_protocol::MAX_AUDIO_CHUNKS,
+                    },
+                    output,
+                );
+            };
+            last_sequence = next;
+            if last_sequence > voxa_speech_protocol::MAX_AUDIO_CHUNKS {
+                return self.terminal(
+                    request_id,
+                    TerminalError::AudioOverflow {
+                        capacity: voxa_speech_protocol::MAX_AUDIO_CHUNKS,
+                    },
+                    output,
+                );
+            }
+            self.audio(request_id, last_sequence, chunk, output)?;
+            if !self
+                .active
+                .as_ref()
+                .is_some_and(|(active_id, _)| *active_id == request_id)
+            {
+                return Ok(());
+            }
+        }
+        self.end_audio(request_id, last_sequence, output)
+    }
+
     /// Serve one connection until the parent closes stdin or sends a malformed
     /// frame. A clean EOF between frames returns `Ok(())` so the process exits
     /// without leaving work behind.
@@ -580,6 +648,10 @@ mod tests {
     fn events(mut output: &[u8]) -> Vec<Event> {
         let hello = read_worker_hello(&mut output).unwrap().unwrap();
         assert_eq!(hello.protocol_version, 1);
+        read_events(output)
+    }
+
+    fn read_events(mut output: &[u8]) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(event) = read_event(&mut output).unwrap() {
             events.push(event);
@@ -1555,6 +1627,216 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::AudioAccepted { .. }))
         );
+    }
+
+    #[test]
+    fn streaming_sessions_emit_ordered_previews_and_one_final() {
+        let (output, result) = run(
+            |input| {
+                write_command(
+                    input,
+                    &Command::LoadModel {
+                        request_id: id(1),
+                        model: parakeet(),
+                        unload_after_minutes: None,
+                    },
+                )
+                .unwrap();
+                write_command(
+                    input,
+                    &Command::BeginAudio {
+                        request_id: id(2),
+                        model: parakeet(),
+                        session_id: 9,
+                        format: AudioFormat::CANONICAL,
+                        options: RecognitionOptions {
+                            live_preview: true,
+                            ..RecognitionOptions::default()
+                        },
+                    },
+                )
+                .unwrap();
+                for sequence in 1..=3u32 {
+                    write_audio(input, id(2), sequence, &[0; 160]).unwrap();
+                }
+                write_command(
+                    input,
+                    &Command::EndAudio {
+                        request_id: id(2),
+                        last_sequence: 3,
+                    },
+                )
+                .unwrap();
+            },
+            MockEngine::new(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let events = events(&output);
+        let previews: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Partial { sequence, .. } => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews, [1, 2, 3]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Final { .. }))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Final { text, .. } if text == "mock transcript: 480 samples"
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::AudioAck { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn complete_recordings_work_for_batch_and_streaming_models_with_explicit_end() {
+        let mut worker = Worker::new(MockEngine::new());
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        write_command(
+            &mut input,
+            &Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        worker.serve(&mut input.as_slice(), &mut output).unwrap();
+
+        // Serve one complete recording through the worker helper on an
+        // explicit end marker. A streaming model produces ordered previews.
+        let mut streaming = Vec::new();
+        worker
+            .transcribe_recording(
+                id(3),
+                parakeet(),
+                7,
+                RecognitionOptions {
+                    live_preview: true,
+                    ..RecognitionOptions::default()
+                },
+                &[4; 400],
+                &mut streaming,
+            )
+            .unwrap();
+        let streaming_events = read_events(&streaming);
+        let previews: Vec<u32> = streaming_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Partial { sequence, .. } => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews, [1]);
+        assert_eq!(
+            streaming_events
+                .iter()
+                .filter(|event| matches!(event, Event::Final { .. }))
+                .count(),
+            1
+        );
+        assert!(streaming_events.iter().any(|event| matches!(
+            event,
+            Event::Final { text, .. } if text == "mock transcript: 400 samples"
+        )));
+
+        // Load a batch-only model, then verify no previews and one final.
+        let mut load = Vec::new();
+        worker
+            .command(
+                Command::LoadModel {
+                    request_id: id(2),
+                    model: ModelSpec::WhisperBase,
+                    unload_after_minutes: None,
+                },
+                &mut load,
+            )
+            .unwrap();
+        assert!(read_events(&load).contains(&Event::ModelReady {
+            request_id: id(2),
+            model: ModelSpec::WhisperBase,
+            audio: AudioFormat::CANONICAL,
+        }));
+        let mut batch = Vec::new();
+        worker
+            .transcribe_recording(
+                id(4),
+                ModelSpec::WhisperBase,
+                8,
+                RecognitionOptions {
+                    live_preview: false,
+                    language: LanguageHint::new("es").unwrap(),
+                    vocabulary: Vec::new(),
+                },
+                &[5; 500],
+                &mut batch,
+            )
+            .unwrap();
+        let batch_events = read_events(&batch);
+        assert!(
+            !batch_events
+                .iter()
+                .any(|event| matches!(event, Event::Partial { .. }))
+        );
+        assert_eq!(
+            batch_events
+                .iter()
+                .filter(|event| matches!(event, Event::Final { .. }))
+                .count(),
+            1
+        );
+        assert!(batch_events.contains(&Event::AudioAccepted {
+            request_id: id(4),
+            format: AudioFormat::CANONICAL,
+        }));
+        assert!(batch_events.iter().any(|event| matches!(
+            event,
+            Event::Final { text, language, .. }
+                if text == "mock transcript: 500 samples"
+                    && *language == LanguageHint::new("es").unwrap()
+        )));
+
+        // Empty complete recordings still end explicitly with last_sequence 0.
+        let mut empty = Vec::new();
+        worker
+            .transcribe_recording(
+                id(5),
+                ModelSpec::WhisperBase,
+                9,
+                RecognitionOptions::default(),
+                &[],
+                &mut empty,
+            )
+            .unwrap();
+        let empty_events = read_events(&empty);
+        assert!(empty_events.iter().any(|event| matches!(
+            event,
+            Event::Final { text, duration_ms: 0, .. } if text.is_empty()
+        )));
+
+        // Repeating the end marker for a completed request never emits a
+        // second final. Only the new ping receives a response.
+        let mut duplicate = Vec::new();
+        worker.end_audio(id(5), 0, &mut duplicate).unwrap();
+        assert!(read_events(&duplicate).is_empty());
+        worker
+            .command(Command::Ping { request_id: id(6) }, &mut duplicate)
+            .unwrap();
+        assert_eq!(read_events(&duplicate), [Event::Pong { request_id: id(6) }]);
     }
 
     #[test]

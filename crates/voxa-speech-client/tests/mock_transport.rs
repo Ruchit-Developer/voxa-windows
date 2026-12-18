@@ -697,3 +697,232 @@ fn close_drops_shared_writer_and_fails_pending_clones() {
     mock.client.close();
     assert!(mock.wire.recv_timeout(Duration::from_millis(20)).is_err());
 }
+
+#[test]
+fn complete_recording_is_sent_as_ordered_bounded_chunks_with_explicit_end() {
+    use voxa_speech_protocol::MAX_CHUNK_SAMPLES;
+
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    let mut audio = mock
+        .client
+        .begin_audio(parakeet(), 11, RecognitionOptions::default())
+        .unwrap();
+    let id = audio.request_id();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::BeginAudio {
+            request_id: id,
+            model: parakeet(),
+            session_id: 11,
+            format: ProtocolAudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        })
+    );
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    audio.wait_accepted().unwrap();
+
+    let samples = vec![7i16; MAX_CHUNK_SAMPLES as usize + 3];
+    assert_eq!(audio.finish_recording(&samples).unwrap(), 2);
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Audio {
+            request_id: id,
+            sequence: 1,
+            samples: vec![7; MAX_CHUNK_SAMPLES as usize],
+        }
+    );
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Audio {
+            request_id: id,
+            sequence: 2,
+            samples: vec![7; 3],
+        }
+    );
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::EndAudio {
+            request_id: id,
+            last_sequence: 2,
+        })
+    );
+    // The explicit end marker is required and cannot be sent twice.
+    assert_eq!(audio.end_audio(), Err(ClientError::RequestFinished));
+    assert_eq!(audio.send_audio(&[1]), Err(ClientError::RequestFinished));
+
+    mock.events
+        .send(ReadStep::Event(Event::Final {
+            request_id: id,
+            text: "synthetic complete recording".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 100,
+            finalization_ms: 1,
+        }))
+        .unwrap();
+    assert!(matches!(
+        audio.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Final { .. }
+    ));
+    // A terminal event ends the request; no second final can be consumed.
+    assert_eq!(audio.recv(), Err(ClientError::RequestFinished));
+}
+
+#[test]
+fn transcribe_recording_runs_batch_request_without_partial_events() {
+    let Mock {
+        client,
+        wire,
+        events,
+    } = mock();
+    let _ = wire.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let Wire::Command(Command::BeginAudio {
+            request_id,
+            model,
+            session_id,
+            format,
+            options,
+        }) = wire.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("expected begin_audio");
+        };
+        assert_eq!(model, parakeet());
+        assert_eq!(session_id, 23);
+        assert_eq!(format, ProtocolAudioFormat::CANONICAL);
+        assert!(!options.live_preview);
+        events
+            .send(ReadStep::Event(Event::AudioAccepted {
+                request_id,
+                format: ProtocolAudioFormat::CANONICAL,
+            }))
+            .unwrap();
+
+        let mut next_sequence = 1;
+        loop {
+            match wire.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Wire::Audio {
+                    request_id: id,
+                    sequence,
+                    samples,
+                } => {
+                    assert_eq!(id, request_id);
+                    assert_eq!(sequence, next_sequence);
+                    assert!(!samples.is_empty());
+                    events
+                        .send(ReadStep::Event(Event::AudioAck {
+                            request_id,
+                            sequence,
+                            samples: samples.len() as u32,
+                        }))
+                        .unwrap();
+                    next_sequence += 1;
+                }
+                Wire::Command(Command::EndAudio {
+                    request_id: id,
+                    last_sequence,
+                }) => {
+                    assert_eq!(id, request_id);
+                    assert_eq!(last_sequence, next_sequence - 1);
+                    events
+                        .send(ReadStep::Event(Event::Final {
+                            request_id,
+                            text: "synthetic transcript".into(),
+                            model,
+                            language: LanguageHint::auto(),
+                            duration_ms: 10,
+                            finalization_ms: 1,
+                        }))
+                        .unwrap();
+                    break;
+                }
+                other => panic!("unexpected wire frame: {other:?}"),
+            }
+        }
+    });
+
+    let event = client
+        .transcribe_recording(
+            parakeet(),
+            23,
+            RecognitionOptions::default(),
+            &vec![3; voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize + 1],
+        )
+        .unwrap();
+    assert!(matches!(event, Event::Final { ref text, .. } if text == "synthetic transcript"));
+    server.join().unwrap();
+}
+
+#[test]
+fn previews_must_be_strictly_increasing_and_terminal_events_are_single() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    let mut audio = mock
+        .client
+        .begin_audio(parakeet(), 31, RecognitionOptions::default())
+        .unwrap();
+    let id = audio.request_id();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    for sequence in [1, 3, 3] {
+        mock.events
+            .send(ReadStep::Event(Event::Partial {
+                request_id: id,
+                sequence,
+                text: "synthetic preview".into(),
+            }))
+            .unwrap();
+    }
+    assert!(matches!(
+        audio.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Partial { sequence: 1, .. }
+    ));
+    assert!(matches!(
+        audio.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Partial { sequence: 3, .. }
+    ));
+    assert_eq!(
+        audio.recv_timeout(Duration::from_secs(1)),
+        Err(ClientError::Protocol(ProtocolError::InvalidPreviewSequence))
+    );
+}
+
+#[test]
+fn blank_recording_still_requires_explicit_end_marker() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    let mut audio = mock
+        .client
+        .begin_audio(parakeet(), 41, RecognitionOptions::default())
+        .unwrap();
+    let id = audio.request_id();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    assert_eq!(audio.finish_recording(&[]).unwrap(), 0);
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::EndAudio {
+            request_id: id,
+            last_sequence: 0,
+        })
+    );
+}
