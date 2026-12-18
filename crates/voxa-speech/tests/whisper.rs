@@ -1,0 +1,610 @@
+#![cfg(feature = "whisper")]
+//! Whisper inference coverage for the real worker engine.
+//!
+//! Missing and invalid model cases run without weights. The reference-clip and
+//! offline-reload checks are ignored because they need verified local fixtures:
+//! `target/ggml-base.bin` and a synthetic 16 kHz mono PCM clip produced by
+//! `say`/`afconvert` (see `tests/dictation.sh`, which creates
+//! `target/dictation.wav`). Run them with:
+//!
+//! `cargo test -p voxa-speech --features whisper --test whisper -- --ignored --nocapture`
+//!
+//! `VOXA_WHISPER_REFERENCE` may point at a different raw little-endian i16 PCM
+//! clip at 16 kHz mono.
+
+use std::{
+    fs,
+    io::{BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use voxa_speech::{USAGE, Worker, WorkerError};
+use voxa_speech_engine::{WHISPER_BASE_FILE, WhisperEngine};
+use voxa_speech_protocol::{
+    AudioFormat, ClientHello, Command, Event, LanguageHint, MAX_CHUNK_SAMPLES, ModelPath,
+    ModelSpec, RecognitionOptions, RequestId, TerminalError,
+};
+use voxa_speech_transport::{
+    read_event, read_worker_hello, write_audio, write_client_hello, write_command,
+};
+
+fn id(value: u64) -> RequestId {
+    RequestId::new(value).unwrap()
+}
+
+fn whisper_base() -> ModelSpec {
+    ModelSpec::WhisperBase
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "voxa-speech-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn worker_events(output: &[u8]) -> Vec<Event> {
+    let mut cursor = output;
+    let hello = read_worker_hello(&mut cursor).unwrap().unwrap();
+    assert_eq!(hello.protocol_version, 1);
+    let mut events = Vec::new();
+    while let Some(event) = read_event(&mut cursor).unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+fn serve_worker(
+    models_dir: &Path,
+    build: impl FnOnce(&mut Vec<u8>),
+) -> (Vec<Event>, Result<(), WorkerError>) {
+    let mut input = Vec::new();
+    write_client_hello(&mut input, &ClientHello::new("whisper-test").unwrap()).unwrap();
+    build(&mut input);
+    let mut output = Vec::new();
+    let result =
+        Worker::new(WhisperEngine::new(models_dir)).serve(&mut input.as_slice(), &mut output);
+    (worker_events(&output), result)
+}
+
+fn write_load(input: &mut impl Write, request: RequestId, model: ModelSpec) {
+    write_command(
+        input,
+        &Command::LoadModel {
+            request_id: request,
+            model,
+            unload_after_minutes: None,
+        },
+    )
+    .unwrap();
+}
+
+fn write_audio_transcription(
+    input: &mut impl Write,
+    request: RequestId,
+    model: ModelSpec,
+    samples: &[i16],
+    language: &str,
+) -> u32 {
+    write_command(
+        input,
+        &Command::BeginAudio {
+            request_id: request,
+            model,
+            session_id: 7,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions {
+                live_preview: false,
+                language: LanguageHint::new(language).unwrap(),
+                vocabulary: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let mut sequence = 0u32;
+    for chunk in samples.chunks(MAX_CHUNK_SAMPLES as usize) {
+        sequence += 1;
+        write_audio(input, request, sequence, chunk).unwrap();
+    }
+    write_command(
+        input,
+        &Command::EndAudio {
+            request_id: request,
+            last_sequence: sequence,
+        },
+    )
+    .unwrap();
+    sequence
+}
+
+fn final_for(events: &[Event], request: RequestId) -> &Event {
+    events
+        .iter()
+        .find(|event| matches!(event, Event::Final { request_id, .. } if *request_id == request))
+        .unwrap_or_else(|| panic!("missing Final for {request:?}: {events:?}"))
+}
+
+fn fixture_target() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
+}
+
+fn fixture_model() -> PathBuf {
+    fixture_target().join("ggml-base.bin")
+}
+
+fn fixture_clip() -> PathBuf {
+    std::env::var_os("VOXA_WHISPER_REFERENCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fixture_target().join("dictation.pcm"))
+}
+
+fn read_pcm(path: &Path) -> Vec<i16> {
+    let bytes = fs::read(path)
+        .unwrap_or_else(|error| panic!("missing fixture {}: {error}", path.display()));
+    assert!(bytes.len() >= 2 && bytes.len() % 2 == 0);
+    bytes
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+fn direct_whisper_baseline(model_path: &Path, samples: &[i16], language: &str) -> String {
+    let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
+    let mut session = model.session().expect("open baseline session");
+    let mut options = transcribe_cpp::RunOptions::default();
+    options.language = Some(language.to_owned());
+    let pcm: Vec<f32> = samples
+        .iter()
+        .map(|&sample| sample as f32 / 32768.0)
+        .collect();
+    let transcript = session.run(&pcm, &options).expect("baseline whisper run");
+    transcript.text.trim().to_owned()
+}
+
+fn link_or_copy(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(from, to).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(from, to).unwrap();
+    }
+}
+
+struct InteractiveWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: thread::JoinHandle<Vec<u8>>,
+}
+
+impl InteractiveWorker {
+    fn spawn(models_dir: &Path) -> Self {
+        let mut child = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
+            .args([
+                "--engine",
+                "whisper",
+                "--model-dir",
+                models_dir.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr_pipe = child.stderr.take().unwrap();
+        let stderr = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr_pipe);
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+            bytes
+        });
+        write_client_hello(&mut stdin, &ClientHello::new("whisper-reload").unwrap()).unwrap();
+        let reply = read_worker_hello(&mut stdout).unwrap().unwrap();
+        assert_eq!(reply.protocol_version, 1);
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn send(&mut self, command: &Command) {
+        write_command(&mut self.stdin, command).unwrap();
+    }
+
+    fn next_event(&mut self) -> Event {
+        read_event(&mut self.stdout)
+            .unwrap()
+            .expect("worker closed before the next event")
+    }
+
+    fn expect(&mut self, expected: Event) {
+        assert_eq!(self.next_event(), expected);
+    }
+
+    fn load_ready(&mut self, request: RequestId, model: ModelSpec) {
+        self.send(&Command::LoadModel {
+            request_id: request,
+            model: model.clone(),
+            unload_after_minutes: None,
+        });
+        self.expect(Event::ModelLoading {
+            request_id: request,
+            model: model.clone(),
+        });
+        self.expect(Event::ModelReady {
+            request_id: request,
+            model,
+            audio: AudioFormat::CANONICAL,
+        });
+    }
+
+    fn load_missing(&mut self, request: RequestId, model: ModelSpec) {
+        self.send(&Command::LoadModel {
+            request_id: request,
+            model: model.clone(),
+            unload_after_minutes: None,
+        });
+        self.expect(Event::ModelLoading {
+            request_id: request,
+            model,
+        });
+        self.expect(Event::Error {
+            request_id: request,
+            error: TerminalError::ModelUnavailable,
+        });
+    }
+
+    fn unload(&mut self, request: RequestId) {
+        self.send(&Command::UnloadModel {
+            request_id: request,
+        });
+        self.expect(Event::ModelUnloaded {
+            request_id: request,
+        });
+    }
+
+    fn transcribe_and_expect(
+        &mut self,
+        request: RequestId,
+        model: ModelSpec,
+        samples: &[i16],
+        baseline: &str,
+    ) {
+        let chunks = samples.len().div_ceil(MAX_CHUNK_SAMPLES as usize) as u32;
+        self.send(&Command::BeginAudio {
+            request_id: request,
+            model: model.clone(),
+            session_id: 7,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions {
+                live_preview: false,
+                language: LanguageHint::new("en").unwrap(),
+                vocabulary: Vec::new(),
+            },
+        });
+        self.expect(Event::AudioAccepted {
+            request_id: request,
+            format: AudioFormat::CANONICAL,
+        });
+        for (index, chunk) in samples.chunks(MAX_CHUNK_SAMPLES as usize).enumerate() {
+            let sequence = index as u32 + 1;
+            write_audio(&mut self.stdin, request, sequence, chunk).unwrap();
+            self.expect(Event::AudioAck {
+                request_id: request,
+                sequence,
+                samples: chunk.len() as u32,
+            });
+        }
+        self.send(&Command::EndAudio {
+            request_id: request,
+            last_sequence: chunks,
+        });
+        // Whisper is batch-only: no partials are emitted before the final.
+        let Event::Final {
+            request_id: final_request,
+            text,
+            model: final_model,
+            language,
+            duration_ms,
+            finalization_ms,
+        } = self.next_event()
+        else {
+            panic!("expected Final after EndAudio");
+        };
+        assert_eq!(final_request, request);
+        assert_eq!(text, baseline);
+        assert_eq!(final_model, model);
+        assert_eq!(language, LanguageHint::new("en").unwrap());
+        assert_eq!(duration_ms, samples.len() as u64 * 1000 / 16_000);
+        assert!(
+            finalization_ms > 0,
+            "finalization should be measured separately"
+        );
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        drop(self.stdin);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "worker failed: {status:?}");
+        self.stderr.join().unwrap()
+    }
+}
+
+#[test]
+fn missing_and_invalid_models_fail_with_typed_errors_and_no_paths() {
+    let dir = TempDir::new("missing");
+    let private = "/private/secret/model.gguf";
+    let (events, result) = serve_worker(dir.path(), |input| {
+        write_load(input, id(1), whisper_base());
+        write_load(input, id(2), ModelSpec::WhisperSmall);
+        write_load(
+            input,
+            id(3),
+            ModelSpec::CustomGguf {
+                path: ModelPath::new(private).unwrap(),
+            },
+        );
+        write_command(input, &Command::UnloadModel { request_id: id(4) }).unwrap();
+    });
+    result.unwrap();
+    assert!(events.contains(&Event::Error {
+        request_id: id(1),
+        error: TerminalError::ModelUnavailable,
+    }));
+    assert!(events.contains(&Event::Error {
+        request_id: id(2),
+        error: TerminalError::ModelUnavailable,
+    }));
+    assert!(events.contains(&Event::Error {
+        request_id: id(3),
+        error: TerminalError::ModelUnavailable,
+    }));
+    assert!(events.contains(&Event::ModelUnloaded { request_id: id(4) }));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Event::ModelReady { .. } | Event::AudioAccepted { .. } | Event::Final { .. }
+    )));
+    // Failed loads create and download nothing.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    // Protocol debug output and errors never include the supplied model path.
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("secret"), "{debug}");
+    assert!(!debug.contains(private), "{debug}");
+    assert!(!debug.contains(dir.path().to_str().unwrap()), "{debug}");
+
+    // Invalid local model content is rejected and the file is left untouched.
+    let invalid = dir.path().join("invalid.gguf");
+    fs::write(&invalid, b"GGUF rubbish").unwrap();
+    let (events, result) = serve_worker(dir.path(), |input| {
+        write_load(
+            input,
+            id(1),
+            ModelSpec::CustomGguf {
+                path: ModelPath::new(invalid.to_str().unwrap()).unwrap(),
+            },
+        );
+    });
+    result.unwrap();
+    assert!(events.contains(&Event::Error {
+        request_id: id(1),
+        error: TerminalError::ModelUnavailable,
+    }));
+    assert_eq!(fs::read(&invalid).unwrap(), b"GGUF rubbish");
+}
+
+#[test]
+fn executable_selects_real_whisper_engine_from_cli() {
+    let dir = TempDir::new("cli-missing");
+    let mut input = Vec::new();
+    write_client_hello(&mut input, &ClientHello::new("whisper-cli").unwrap()).unwrap();
+    write_load(&mut input, id(1), whisper_base());
+    let mut child = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
+        .args([
+            "--engine",
+            "whisper",
+            "--model-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&input).unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The mock engine would report ModelReady; the real engine has no local
+    // file and reports a typed unavailable error instead.
+    assert_eq!(
+        worker_events(&output.stdout),
+        [
+            Event::ModelLoading {
+                request_id: id(1),
+                model: whisper_base(),
+            },
+            Event::Error {
+                request_id: id(1),
+                error: TerminalError::ModelUnavailable,
+            },
+        ]
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("cli-missing"), "{stderr}");
+    assert!(USAGE.contains("--engine whisper"));
+
+    let unsupported = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
+        .args(["--engine", "other"])
+        .output()
+        .unwrap();
+    assert_eq!(unsupported.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(unsupported.stderr).unwrap(),
+        format!("voxa-speech: unsupported invocation\n{USAGE}\n")
+    );
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn reference_clip_matches_direct_whisper_baseline() {
+    let model_path = fixture_model();
+    let clip_path = fixture_clip();
+    let samples = read_pcm(&clip_path);
+    let baseline = direct_whisper_baseline(&model_path, &samples, "en");
+    assert!(!baseline.is_empty());
+    assert!(
+        baseline.to_lowercase().contains("fox"),
+        "unexpected baseline transcript: {baseline:?}"
+    );
+
+    let (events, result) = serve_worker(&fixture_target(), |input| {
+        write_load(input, id(1), whisper_base());
+        write_audio_transcription(input, id(2), whisper_base(), &samples, "en");
+    });
+    result.unwrap();
+    assert!(events.contains(&Event::ModelReady {
+        request_id: id(1),
+        model: whisper_base(),
+        audio: AudioFormat::CANONICAL,
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Partial { .. } | Event::Error { .. }))
+    );
+    let Event::Final {
+        text,
+        model,
+        language,
+        duration_ms,
+        finalization_ms,
+        ..
+    } = final_for(&events, id(2))
+    else {
+        unreachable!()
+    };
+    assert_eq!(model, &whisper_base());
+    assert_eq!(language, &LanguageHint::new("en").unwrap());
+    assert_eq!(*duration_ms, samples.len() as u64 * 1000 / 16_000);
+    assert!(*finalization_ms > 0);
+    assert_eq!(text, &baseline);
+    eprintln!(
+        "whisper baseline matches worker for {} samples in {} ms",
+        samples.len(),
+        finalization_ms
+    );
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn offline_reload_and_local_model_paths_work_with_verified_fixture() {
+    let model_path = fixture_model();
+    let clip_path = fixture_clip();
+    let samples = read_pcm(&clip_path);
+    let baseline = direct_whisper_baseline(&model_path, &samples, "en");
+    assert!(!baseline.is_empty());
+
+    let dir = TempDir::new("reload");
+    let linked = dir.path().join(WHISPER_BASE_FILE);
+    link_or_copy(&model_path, &linked);
+    let custom_model = ModelSpec::CustomGguf {
+        path: ModelPath::new(model_path.to_str().unwrap()).unwrap(),
+    };
+
+    let mut worker = InteractiveWorker::spawn(dir.path());
+    // Load the built-in model from the configured directory.
+    worker.load_ready(id(1), whisper_base());
+    // Unloading releases it cleanly before the file disappears.
+    worker.unload(id(2));
+    fs::remove_file(&linked).unwrap();
+    // Reloading reads local files again; a missing file fails instead of
+    // reusing stale weights from the earlier session.
+    worker.load_missing(id(3), whisper_base());
+    // Restoring the local file allows an offline reload.
+    link_or_copy(&model_path, &linked);
+    worker.load_ready(id(4), whisper_base());
+    worker.transcribe_and_expect(id(5), whisper_base(), &samples, &baseline);
+    worker.unload(id(6));
+    // An explicit local model path works with no built-in files present.
+    fs::remove_file(&linked).unwrap();
+    worker.load_ready(id(7), custom_model.clone());
+    worker.transcribe_and_expect(id(8), custom_model.clone(), &samples, &baseline);
+    worker.unload(id(9));
+
+    let stderr = worker.finish();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(!stderr.contains("secret"), "{stderr}");
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+
+    // `VOXA_MODEL_DIR` supplies the models directory when `--model-dir` is
+    // absent, for a worker launched by a supervisor with no extra arguments.
+    link_or_copy(&model_path, &linked);
+    let mut child = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
+        .args(["--engine", "whisper"])
+        .env("VOXA_MODEL_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_client_hello(&mut stdin, &ClientHello::new("whisper-env").unwrap()).unwrap();
+    assert_eq!(
+        read_worker_hello(&mut stdout)
+            .unwrap()
+            .unwrap()
+            .protocol_version,
+        1
+    );
+    write_load(&mut stdin, id(1), whisper_base());
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelLoading {
+            request_id: id(1),
+            model: whisper_base(),
+        })
+    );
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelReady {
+            request_id: id(1),
+            model: whisper_base(),
+            audio: AudioFormat::CANONICAL,
+        })
+    );
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("secret"), "{stderr}");
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+}

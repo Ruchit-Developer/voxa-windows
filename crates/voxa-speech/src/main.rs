@@ -1,33 +1,83 @@
 //! Standalone speech worker process.
 //!
-//! With no arguments the worker speaks the versioned protocol over stdin and
-//! stdout using the deterministic mock engine. Diagnostics stay on stderr.
+//! Handshakes and framed commands travel over stdin and stdout; diagnostics
+//! stay on stderr.
+//!
+//! With no arguments the worker serves the deterministic mock engine.
 //! `--version` prints the binary version and exits without opening the
-//! protocol. Unknown invocations fail with a usage message and exit code 2.
+//! protocol. When built with the `whisper` feature,
+//! `--engine whisper [--model-dir PATH]` serves the real Whisper engine using
+//! local model files (see `VOXA_MODEL_DIR` for the default models directory).
+//! Unknown invocations fail with a usage message and exit code 2.
 
-use std::{ffi::OsStr, process::ExitCode};
+use std::ffi::OsStr;
+#[cfg(feature = "whisper")]
+use std::path::PathBuf;
+use std::process::ExitCode;
 use voxa_speech::WorkerError;
 
+enum Invocation {
+    Mock,
+    Version,
+    #[cfg(feature = "whisper")]
+    Whisper {
+        models_dir: Option<PathBuf>,
+    },
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    match args.next() {
-        None => match serve_stdio() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                // WorkerError only carries safe frame or protocol diagnostics.
-                eprintln!("voxa-speech: {error}");
-                ExitCode::from(1)
-            }
-        },
-        Some(arg) if arg == OsStr::new("--version") && args.next().is_none() => {
+    match parse_args() {
+        Ok(Invocation::Mock) => run(serve_stdio()),
+        Ok(Invocation::Version) => {
             println!("voxa-speech {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some(_) => {
+        #[cfg(feature = "whisper")]
+        Ok(Invocation::Whisper { models_dir }) => run(serve_whisper_stdio(models_dir)),
+        Err(()) => {
             eprintln!("voxa-speech: unsupported invocation");
-            eprintln!("usage: voxa-speech [--version]");
+            eprintln!("{}", voxa_speech::USAGE);
             ExitCode::from(2)
         }
+    }
+}
+
+fn run(result: Result<(), WorkerError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // WorkerError only carries safe frame or protocol diagnostics.
+            eprintln!("voxa-speech: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn parse_args() -> Result<Invocation, ()> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        None => Ok(Invocation::Mock),
+        Some(arg) if arg == OsStr::new("--version") && args.next().is_none() => {
+            Ok(Invocation::Version)
+        }
+        #[cfg(feature = "whisper")]
+        Some(arg) if arg == OsStr::new("--engine") => {
+            if args.next().as_deref() != Some(OsStr::new("whisper")) {
+                return Err(());
+            }
+            let mut models_dir = None;
+            while let Some(flag) = args.next() {
+                if flag != OsStr::new("--model-dir") || models_dir.is_some() {
+                    return Err(());
+                }
+                let Some(value) = args.next() else {
+                    return Err(());
+                };
+                models_dir = Some(PathBuf::from(value));
+            }
+            Ok(Invocation::Whisper { models_dir })
+        }
+        Some(_) => Err(()),
     }
 }
 
@@ -37,4 +87,13 @@ fn serve_stdio() -> Result<(), WorkerError> {
     let mut input = stdin.lock();
     let mut output = stdout.lock();
     voxa_speech::serve(&mut input, &mut output)
+}
+
+#[cfg(feature = "whisper")]
+fn serve_whisper_stdio(models_dir: Option<PathBuf>) -> Result<(), WorkerError> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    voxa_speech::serve_whisper(&mut input, &mut output, models_dir.as_deref())
 }

@@ -8,6 +8,15 @@ voxa-speech-protocol.workspace = true
 voxa-speech-transport.workspace = true
 voxa-speech-engine.workspace = true
 
+[features]
+default = []
+# Real Whisper inference through the isolated worker (CPU path).
+whisper = ["voxa-speech-engine/whisper"]
+# Whisper inference with the Metal backend enabled where supported.
+whisper-metal = ["whisper", "voxa-speech-engine/whisper-metal"]
+
 [dev-dependencies]
 voxa-core.workspace = true
 voxa-speech-client.workspace = true
+# Baseline comparison in the fixture-gated Whisper worker tests.
+transcribe-cpp.workspace = true

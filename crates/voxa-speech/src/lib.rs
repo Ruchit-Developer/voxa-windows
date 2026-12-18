@@ -4,7 +4,9 @@
 //! events to stdout. Diagnostics go to stderr. This module owns handshake
 //! order, request lifetimes, chunk sequence checks and cancellation; the
 //! engine boundary in `voxa-speech-engine` owns model and transcription work.
-//! Until real inference lands the binary runs the deterministic mock engine.
+//! With no arguments the binary serves the deterministic mock engine; when
+//! built with `--features whisper`, `--engine whisper` serves local Whisper
+//! batch inference without microphone or network access.
 
 #![forbid(unsafe_code)]
 
@@ -319,7 +321,10 @@ impl<E: SpeechEngine> Worker<E> {
                 model: model.clone(),
             },
         )?;
-        match self.engine.load_model(engine_model(&model)) {
+        match self
+            .engine
+            .load_model_with_path(engine_model(&model), model_path(&model))
+        {
             Ok(metadata) => {
                 if metadata.sample_rate_hz != AudioFormat::SAMPLE_RATE_HZ
                     || metadata.channels != voxa_speech_engine::CHANNELS
@@ -597,6 +602,15 @@ fn engine_model(model: &ModelSpec) -> EngineModel {
     }
 }
 
+fn model_path(model: &ModelSpec) -> Option<&std::path::Path> {
+    match model {
+        ModelSpec::CustomGguf { path } => Some(std::path::Path::new(path.as_str())),
+        ModelSpec::ParakeetUnifiedEnglish | ModelSpec::WhisperBase | ModelSpec::WhisperSmall => {
+            None
+        }
+    }
+}
+
 fn engine_language(language: &LanguageHint) -> EngineLanguageHint {
     EngineLanguageHint::parse(language.as_str()).unwrap_or_default()
 }
@@ -617,9 +631,44 @@ fn engine_error(error: EngineError, model: &ModelSpec) -> TerminalError {
     }
 }
 
+/// Standalone worker CLI usage shown for unsupported invocations.
+pub const USAGE: &str = if cfg!(feature = "whisper") {
+    "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH]]"
+} else {
+    "usage: voxa-speech [--version]"
+};
+
 /// Run the default worker connection loop over the process pipes.
 pub fn serve(input: &mut impl io::Read, output: &mut impl io::Write) -> Result<(), WorkerError> {
     Worker::new(DefaultEngine::new()).serve(input, output)
+}
+
+/// Local models directory used by the real Whisper engine when `--model-dir`
+/// is not supplied. Reads `VOXA_MODEL_DIR`; returns `None` when it is unset
+/// or empty, in which case built-in models fail as unavailable but explicit
+/// local `CustomGguf` paths still work.
+#[cfg(feature = "whisper")]
+pub fn default_models_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("VOXA_MODEL_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Serve the protocol with the real Whisper engine reading local model files
+/// from `models_dir` (or [`default_models_dir`]). Explicit local model paths
+/// from `CustomGguf` requests use the request path instead. No network access
+/// is performed; missing or invalid model files fail with typed errors.
+#[cfg(feature = "whisper")]
+pub fn serve_whisper(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+) -> Result<(), WorkerError> {
+    let dir = models_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(default_models_dir)
+        .unwrap_or_default();
+    Worker::new(voxa_speech_engine::WhisperEngine::new(dir)).serve(input, output)
 }
 
 /// Build the `worker_shutdown` event used when a supervisor asks the worker to

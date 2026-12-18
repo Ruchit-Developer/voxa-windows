@@ -21,6 +21,12 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "whisper")]
+mod whisper;
+
+#[cfg(feature = "whisper")]
+pub use whisper::{WHISPER_BASE_FILE, WHISPER_SMALL_FILE, WhisperEngine};
+
 /// Canonical engine input rate. Engines accept mono signed 16-bit PCM at this
 /// rate; callers normalize capture and import audio before crossing the
 /// engine boundary.
@@ -312,6 +318,19 @@ pub trait SpeechEngine {
     /// Load and verify a model. Returns its metadata. Loading replaces an
     /// idle model but is rejected while a transcription is active.
     fn load_model(&mut self, model: EngineModel) -> Result<ModelMetadata, EngineError>;
+
+    /// Load a model, using `local_path` when the request names a user-provided
+    /// local model file. Engines without file-backed models ignore the path and
+    /// keep their built-in behavior. The path must be read locally; engines
+    /// never fetch missing files from the network.
+    fn load_model_with_path(
+        &mut self,
+        model: EngineModel,
+        local_path: Option<&std::path::Path>,
+    ) -> Result<ModelMetadata, EngineError> {
+        let _ = local_path;
+        self.load_model(model)
+    }
 
     /// Release the loaded model. Rejected while a transcription is active.
     fn unload_model(&mut self) -> Result<(), EngineError>;

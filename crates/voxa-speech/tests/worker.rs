@@ -479,7 +479,10 @@ fn executable_version_and_unsupported_arguments_do_not_open_protocol() {
         assert!(output.stdout.is_empty());
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
-            "voxa-speech: unsupported invocation\nusage: voxa-speech [--version]\n"
+            format!(
+                "voxa-speech: unsupported invocation\n{}\n",
+                voxa_speech::USAGE
+            )
         );
     }
 }

@@ -3,9 +3,11 @@
 //! This crate owns the platform-independent capture boundary: backend
 //! selection, bounded timestamped frame delivery and permission/availability
 //! errors. The audio callback only offers frames to a bounded queue and never
-//! waits for a consumer or a speech worker. A slow or disconnected consumer is
-//! reported through the overflow counter so callers can surface loss instead
-//! of silently pasting an incomplete transcript.
+//! waits for a consumer or a speech worker. The explicit overflow policy
+//! ([`OverflowPolicy::DropNewestReportLoss`]) keeps earlier queued frames
+//! intact, drops the arriving frame when the queue is full and reports loss
+//! through [`CaptureMetrics`], so callers can surface loss instead of silently
+//! pasting an incomplete transcript.
 //!
 //! Native capture belongs behind [`MicrophoneCapture`]. The deterministic
 //! [`TestSignalBackend`] uses the same path for tests and for machines without
@@ -40,11 +42,11 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use voxa_core::Frame;
 use voxa_platform::{Authorization, Permission, Permissions, Unavailable, permissions::Desktop};
@@ -268,64 +270,192 @@ pub fn check_microphone_permission(permissions: &impl Permissions) -> Result<(),
     }
 }
 
+/// Policy used when a frame arrives while the bounded capture queue is full.
+///
+/// The callback must never wait for the consumer. Under this policy the
+/// arriving frame is dropped, earlier queued frames stay intact and contiguous,
+/// and the loss is counted in [`CaptureMetrics::dropped_frames`]. A caller
+/// that observes loss must report the incomplete recording rather than deliver
+/// it as complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowPolicy {
+    /// Drop the arriving frame, keep queued audio and report the loss.
+    #[default]
+    DropNewestReportLoss,
+}
+
+/// Snapshot of bounded-queue activity for one capture stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureMetrics {
+    /// Configured maximum number of queued frames.
+    pub capacity: usize,
+    /// Frames currently waiting for the consumer.
+    pub queue_depth: usize,
+    /// Highest queue depth observed while offering or draining frames.
+    pub peak_queue_depth: usize,
+    /// Frames offered by the audio callback, including dropped frames.
+    pub offered_frames: u64,
+    /// Frames accepted into the queue.
+    pub queued_frames: u64,
+    /// Frames dropped because the queue was full or closed.
+    pub dropped_frames: u64,
+    /// Longest time spent inside one nonblocking [`CaptureSink::offer`] call.
+    pub max_offer_duration: Duration,
+}
+
+impl CaptureMetrics {
+    /// True while every offered frame was accepted, so queued audio is intact.
+    pub const fn is_intact(&self) -> bool {
+        self.dropped_frames == 0
+    }
+}
+
+pub(crate) struct QueueMetrics {
+    capacity: usize,
+    depth: AtomicUsize,
+    peak_depth: AtomicUsize,
+    offered: AtomicU64,
+    queued: AtomicU64,
+    dropped: AtomicU64,
+    max_offer_nanos: AtomicU64,
+}
+
+impl QueueMetrics {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            depth: AtomicUsize::new(0),
+            peak_depth: AtomicUsize::new(0),
+            offered: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            max_offer_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn reserve(&self) -> usize {
+        self.depth.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn consumed(&self) {
+        self.depth.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn record(&self, elapsed: Duration, accepted: bool, reserved_depth: usize) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.max_offer_nanos.fetch_max(nanos, Ordering::Relaxed);
+        self.offered.fetch_add(1, Ordering::Relaxed);
+        if accepted {
+            self.queued.fetch_add(1, Ordering::Relaxed);
+            self.peak_depth.fetch_max(reserved_depth, Ordering::Relaxed);
+        } else {
+            // Reservation did not become a queued frame.
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn snapshot(&self) -> CaptureMetrics {
+        // `depth` temporarily includes offers that reserved a slot before
+        // `try_send` completed. Clamp snapshots to the configured capacity so
+        // reported measurements never claim more queued frames than possible.
+        let capacity = self.capacity;
+        CaptureMetrics {
+            capacity,
+            queue_depth: self.depth.load(Ordering::Relaxed).min(capacity),
+            peak_queue_depth: self.peak_depth.load(Ordering::Relaxed).min(capacity),
+            offered_frames: self.offered.load(Ordering::Relaxed),
+            queued_frames: self.queued.load(Ordering::Relaxed),
+            dropped_frames: self.dropped(),
+            max_offer_duration: Duration::from_nanos(self.max_offer_nanos.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 /// Bounded nonblocking queue for capture frames. The audio callback owns a
 /// clone of [`CaptureSink`] and calls [`CaptureSink::offer`], which never waits
-/// for the consumer. Full or disconnected queues increment the overflow count
-/// so the session can report loss.
+/// for the consumer. A full or disconnected queue applies the explicit
+/// [`OverflowPolicy::DropNewestReportLoss`] policy: the arriving frame is
+/// dropped and counted, earlier queued frames remain intact, and a stalled
+/// consumer is reported through [`CaptureMetrics::dropped_frames`].
 #[derive(Clone)]
 pub struct CaptureSink {
     sender: SyncSender<CaptureFrame>,
-    overflowed: Arc<AtomicU64>,
+    metrics: Arc<QueueMetrics>,
 }
 
 impl CaptureSink {
+    /// Policy applied to frames that arrive while the bounded queue is full.
+    pub const OVERFLOW_POLICY: OverflowPolicy = OverflowPolicy::DropNewestReportLoss;
+
     /// Offer one frame. Returns `true` when queued and `false` when the queue
-    /// was full or disconnected. Never blocks.
+    /// was full or disconnected. Never blocks. A `false` result means audio was
+    /// lost and is reflected in [`CaptureSink::metrics`].
     pub fn offer(&self, frame: CaptureFrame) -> bool {
-        match self.sender.try_send(frame) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.overflowed.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        let started = Instant::now();
+        let reserved = self.metrics.reserve();
+        let accepted = self.sender.try_send(frame).is_ok();
+        let elapsed = started.elapsed();
+        self.metrics.record(elapsed, accepted, reserved);
+        accepted
     }
 
     /// Number of frames dropped because the bounded queue was full or closed.
     pub fn overflowed(&self) -> u64 {
-        self.overflowed.load(Ordering::Relaxed)
+        self.metrics.dropped()
     }
 
-    /// Shared overflow counter that stays readable after the capture session
-    /// ends and drops this sink. Each recording keeps one handle so callers can
-    /// report loss after the input is released.
-    pub fn overflow_handle(&self) -> Arc<AtomicU64> {
-        self.overflowed.clone()
+    /// Current bounded-queue measurements. Readable from any thread without
+    /// waiting for the audio callback or consumer.
+    pub fn metrics(&self) -> CaptureMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Shared metrics that stay readable after the capture session ends and
+    /// drops this sink.
+    pub(crate) fn metrics_handle(&self) -> Arc<QueueMetrics> {
+        self.metrics.clone()
     }
 }
 
 /// Consumer side of a bounded capture queue.
 pub struct CaptureReceiver {
     receiver: Receiver<CaptureFrame>,
+    metrics: Arc<QueueMetrics>,
 }
 
 impl CaptureReceiver {
+    fn take(&self, frame: CaptureFrame) -> CaptureFrame {
+        self.metrics.consumed();
+        frame
+    }
+
+    /// Current bounded-queue measurements.
+    pub fn metrics(&self) -> CaptureMetrics {
+        self.metrics.snapshot()
+    }
+
     pub fn recv(&self) -> Result<CaptureFrame, CaptureError> {
         self.receiver
             .recv()
+            .map(|frame| self.take(frame))
             .map_err(|_| CaptureError::HardwareUnavailable)
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<CaptureFrame, CaptureError> {
         match self.receiver.recv_timeout(timeout) {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => Ok(self.take(frame)),
             Err(RecvTimeoutError::Timeout) => Err(CaptureError::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(CaptureError::HardwareUnavailable),
         }
     }
 
     pub fn try_recv(&self) -> Option<CaptureFrame> {
-        self.receiver.try_recv().ok()
+        self.receiver.try_recv().ok().map(|frame| self.take(frame))
     }
 
     /// Try to receive without waiting. `Ok(None)` means the queue is empty but
@@ -334,7 +464,7 @@ impl CaptureReceiver {
     /// distinguish "nothing yet" from "capture ended".
     pub fn try_recv_status(&self) -> Result<Option<CaptureFrame>, CaptureError> {
         match self.receiver.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
+            Ok(frame) => Ok(Some(self.take(frame))),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(CaptureError::HardwareUnavailable),
         }
@@ -347,12 +477,13 @@ pub fn capture_queue(capacity: usize) -> Result<(CaptureSink, CaptureReceiver), 
         return Err(CaptureError::InvalidConfiguration);
     }
     let (sender, receiver) = mpsc::sync_channel(capacity);
+    let metrics = Arc::new(QueueMetrics::new(capacity));
     Ok((
         CaptureSink {
             sender,
-            overflowed: Arc::new(AtomicU64::new(0)),
+            metrics: metrics.clone(),
         },
-        CaptureReceiver { receiver },
+        CaptureReceiver { receiver, metrics },
     ))
 }
 
@@ -731,7 +862,20 @@ mod tests {
         assert!(sink.offer(signal.frame(CaptureConfig::CANONICAL, 0)));
         assert!(!sink.offer(signal.frame(CaptureConfig::CANONICAL, 1)));
         assert_eq!(sink.overflowed(), 1);
+        let metrics = sink.metrics();
+        assert_eq!(metrics.capacity, 1);
+        assert_eq!(metrics.queue_depth, 1);
+        assert_eq!(metrics.peak_queue_depth, 1);
+        assert_eq!(metrics.offered_frames, 2);
+        assert_eq!(metrics.queued_frames, 1);
+        assert_eq!(metrics.dropped_frames, 1);
+        assert!(!metrics.is_intact());
         assert_eq!(receiver.try_recv().unwrap().sequence, 0);
+        assert_eq!(receiver.metrics().queue_depth, 0);
         assert!(receiver.try_recv().is_none());
+        assert_eq!(
+            CaptureSink::OVERFLOW_POLICY,
+            OverflowPolicy::DropNewestReportLoss
+        );
     }
 }
