@@ -51,6 +51,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Portable microphone capture contract, input devices and test signal | [voxa-audio](crates/voxa-audio/src/lib.rs), [devices](crates/voxa-audio/src/devices.rs), [capture tests](crates/voxa-audio/tests/capture.rs), [device tests](crates/voxa-audio/tests/devices.rs) |
 | Main-process recording session ownership and lifecycle | [session](crates/voxa-audio/src/session.rs), [session tests](crates/voxa-audio/tests/sessions.rs) |
 | Platform contracts and capability probes | [voxa-platform](crates/voxa-platform/src/lib.rs), [mock tests](crates/voxa-platform/tests/platform.rs) |
+| Push-to-talk and hands-free triggers | [trigger.rs](crates/voxa-core/src/trigger.rs), [trigger tests](crates/voxa-core/tests/triggers.rs), [audio trigger tests](crates/voxa-audio/tests/triggers.rs), [hardware test](crates/voxa-audio/src/session/hardware.rs) |
 | Session, audio handoff and UI events | [main.rs](src/main.rs), [indicator.rs](src/indicator.rs), [mac.m](src/mac.m) |
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
 | Opt-in migration of macOS settings, model paths and history | [migrate.py](tools/migrate.py), [fixture tests](tests/migration.py) |
@@ -104,6 +105,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Change | Checks from the repository root |
 | --- | --- |
 | Rust logic | `cargo test --locked` and focused regression tests |
+| Push-to-talk and hands-free triggers | `cargo test --locked -p voxa-core --test triggers` and `cargo test --locked -p voxa-audio --test triggers`; hardware: `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` |
 | Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
 | Cross-platform workspace CI | Workspace GitHub Actions workflow (macOS, Windows, Linux) |

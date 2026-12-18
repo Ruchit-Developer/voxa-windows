@@ -6,6 +6,7 @@ mod event;
 pub mod lifecycle;
 pub mod snapshot;
 mod state;
+pub mod trigger;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use event::{AppEvent, InputChange};
