@@ -8,7 +8,7 @@
 //! and failed handshake paths always kill and reap the child before returning,
 //! and the destructor initiates the same nonblocking cleanup as shutdown.
 
-use crate::{PipeReader, PipeWriter, RequestIdSource, SpeechClient};
+use crate::{PipeReader, PipeWriter, RequestDeadlines, RequestIdSource, SpeechClient};
 use std::{
     process::{Child, Command, Stdio},
     sync::{
@@ -34,6 +34,7 @@ pub struct WorkerSupervisor {
     command: Command,
     ids: RequestIdSource,
     client_version: String,
+    deadlines: RequestDeadlines,
     ready_timeout: Duration,
     shutdown_grace: Duration,
     child: Option<Child>,
@@ -55,6 +56,7 @@ impl WorkerSupervisor {
             command,
             ids: RequestIdSource::new(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
+            deadlines: RequestDeadlines::default(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             child: None,
@@ -86,6 +88,13 @@ impl WorkerSupervisor {
     /// Version string sent in `client_hello` for diagnostics only.
     pub fn with_client_version(mut self, version: impl Into<String>) -> Self {
         self.client_version = version.into();
+        self
+    }
+
+    /// Configure the default deadlines applied to every client this
+    /// supervisor starts.
+    pub fn with_request_deadlines(mut self, deadlines: RequestDeadlines) -> Self {
+        self.deadlines = deadlines;
         self
     }
 
@@ -150,15 +159,17 @@ impl WorkerSupervisor {
 
         let ids = self.ids.clone();
         let version = self.client_version.clone();
+        let deadlines = self.deadlines;
         let (sender, receiver) = mpsc::sync_channel(1);
         let handshake = thread::Builder::new()
             .name("voxa-speech-handshake".into())
             .spawn(move || {
-                let result = SpeechClient::connect_with_ids(
+                let result = SpeechClient::connect_with_ids_and_deadlines(
                     PipeWriter::new(stdin),
                     PipeReader::new(stdout),
                     &version,
                     ids,
+                    deadlines,
                 );
                 let _ = sender.send(result);
             });

@@ -116,14 +116,7 @@ fn parakeet() -> ModelSpec {
 }
 
 fn ping_id(command: Command) -> RequestId {
-    match command {
-        Command::Ping { request_id }
-        | Command::LoadModel { request_id, .. }
-        | Command::UnloadModel { request_id }
-        | Command::BeginAudio { request_id, .. }
-        | Command::EndAudio { request_id, .. }
-        | Command::Cancel { request_id } => request_id,
-    }
+    command.request_id()
 }
 
 #[test]
@@ -925,4 +918,231 @@ fn blank_recording_still_requires_explicit_end_marker() {
             last_sequence: 0,
         })
     );
+}
+
+#[test]
+fn cancel_session_releases_only_matching_session_and_isolates_later_replies() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let mut first = mock
+        .client
+        .begin_audio(parakeet(), 7, RecognitionOptions::default())
+        .unwrap();
+    let first_id = first.request_id();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::BeginAudio {
+            request_id: first_id,
+            model: parakeet(),
+            session_id: 7,
+            format: ProtocolAudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        })
+    );
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: first_id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    first.wait_accepted().unwrap();
+
+    let mut other = mock
+        .client
+        .begin_audio(parakeet(), 8, RecognitionOptions::default())
+        .unwrap();
+    let other_id = other.request_id();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::BeginAudio {
+            request_id: other_id,
+            model: parakeet(),
+            session_id: 8,
+            format: ProtocolAudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        })
+    );
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: other_id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    other.wait_accepted().unwrap();
+
+    assert_eq!(mock.client.cancel_session(7).unwrap(), 1);
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::Cancel {
+            request_id: first_id
+        })
+    );
+    assert_eq!(
+        first.recv(),
+        Err(ClientError::Cancelled {
+            request_id: first_id
+        })
+    );
+
+    // The next session is unaffected by late or duplicate replies from the
+    // cancelled session, and still receives its own final.
+    let next = mock
+        .client
+        .begin_audio(parakeet(), 9, RecognitionOptions::default())
+        .unwrap();
+    let next_id = next.request_id();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::BeginAudio {
+            request_id: next_id,
+            model: parakeet(),
+            session_id: 9,
+            format: ProtocolAudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        })
+    );
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: next_id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    for event in [
+        Event::Final {
+            request_id: first_id,
+            text: "stale transcript".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 1,
+        },
+        Event::Final {
+            request_id: first_id,
+            text: "duplicate transcript".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 1,
+        },
+        Event::Final {
+            request_id: other_id,
+            text: "other transcript".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 1,
+        },
+    ] {
+        mock.events.send(ReadStep::Event(event)).unwrap();
+    }
+    let mut next = next;
+    next.wait_accepted().unwrap();
+    next.send_audio(&[1, 2]).unwrap();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Audio {
+            request_id: next_id,
+            sequence: 1,
+            samples: vec![1, 2],
+        }
+    );
+    next.end_audio().unwrap();
+    assert_eq!(
+        mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::EndAudio {
+            request_id: next_id,
+            last_sequence: 1,
+        })
+    );
+    mock.events
+        .send(ReadStep::Event(Event::Final {
+            request_id: next_id,
+            text: "next transcript".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 2,
+            finalization_ms: 1,
+        }))
+        .unwrap();
+    assert!(matches!(
+        next.wait_terminal_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Final { request_id, ref text, .. } if request_id == next_id && text == "next transcript"
+    ));
+    assert!(matches!(
+        other.wait_terminal_timeout(Duration::from_secs(1)).unwrap(),
+        Event::Final { request_id, ref text, .. } if request_id == other_id && text == "other transcript"
+    ));
+    let unmatched = mock.client.take_unmatched_events();
+    assert!(unmatched.iter().any(|event| matches!(event, Event::Final { request_id, text, .. } if *request_id == first_id && text == "stale transcript")));
+    assert!(unmatched.iter().any(|event| matches!(event, Event::Final { request_id, text, .. } if *request_id == first_id && text == "duplicate transcript")));
+}
+
+#[test]
+fn client_deadlines_are_configurable_and_timeouts_cancel_the_worker_request() {
+    use voxa_speech_client::RequestDeadlines;
+
+    let (wire_tx, wire_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
+    let client = SpeechClient::connect_with_deadlines(
+        MockWriter { wire: wire_tx },
+        MockReader {
+            hello: Some(Ok(ProtocolWorkerHello::current("test").unwrap())),
+            events: events_rx,
+        },
+        "test",
+        RequestDeadlines::uniform(Duration::from_millis(30)),
+    )
+    .unwrap();
+    let _ = wire_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(client.deadlines().request, Duration::from_millis(30));
+
+    let request = client.ping().unwrap();
+    let request_id = request.request_id();
+    assert_eq!(
+        wire_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::Ping { request_id })
+    );
+    assert_eq!(request.wait(), Err(ClientError::Timeout));
+    assert_eq!(
+        wire_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::Cancel { request_id })
+    );
+
+    let mut audio = client
+        .begin_audio(parakeet(), 12, RecognitionOptions::default())
+        .unwrap();
+    let audio_id = audio.request_id();
+    let _ = wire_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(audio.wait_accepted(), Err(ClientError::Timeout));
+    assert_eq!(
+        wire_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Wire::Command(Command::Cancel {
+            request_id: audio_id
+        })
+    );
+    // Late acceptance after timeout cannot revive the abandoned request.
+    events_tx
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: audio_id,
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    let next = client.ping().unwrap();
+    let next_id = next.request_id();
+    let _ = wire_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    events_tx
+        .send(ReadStep::Event(Event::Pong {
+            request_id: next_id,
+        }))
+        .unwrap();
+    assert_eq!(
+        next.wait(),
+        Ok(Event::Pong {
+            request_id: next_id
+        })
+    );
+    assert!(client.take_unmatched_events().iter().any(
+        |event| matches!(event, Event::AudioAccepted { request_id, .. } if *request_id == audio_id)
+    ));
 }
