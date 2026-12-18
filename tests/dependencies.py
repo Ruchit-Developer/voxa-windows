@@ -2,6 +2,7 @@
 import copy
 import json
 import pathlib
+import platform
 import re
 import subprocess
 
@@ -352,19 +353,23 @@ assert audio == {
 }, audio
 
 models = packages(tree("-p", "voxa-models", "-e", "normal", "--prefix", "none"))
-assert models == {
+expected_models = {
     "voxa-models",
     "voxa-platform",
     "sha2",
     "cfg-if",
     "cpufeatures",
-    "libc",
     "digest",
     "block-buffer",
     "generic-array",
     "typenum",
     "crypto-common",
-}, models
+}
+# cpufeatures depends on libc only for some architectures (including Apple
+# Silicon and aarch64/loongarch64 Linux), not x86_64 Linux CI runners.
+if platform.machine().lower() in {"arm64", "aarch64", "loongarch64"}:
+    expected_models.add("libc")
+assert models == expected_models, models
 
 protocol = packages(tree("-p", "voxa-speech-protocol", "-e", "normal", "--prefix", "none"))
 transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--prefix", "none"))
