@@ -10,8 +10,8 @@
 
 use std::{collections::HashSet, fmt, io};
 use voxa_speech_engine::{
-    EngineError, EngineModel, LanguageHint as EngineLanguageHint, MockEngine, SpeechEngine,
-    TranscriptionRequest,
+    EngineError, EngineLifecycle, EngineModel, LanguageHint as EngineLanguageHint, MockEngine,
+    SpeechEngine, TranscriptionRequest,
 };
 use voxa_speech_protocol::{
     AudioFormat, Command, Event, Handshake, LanguageHint, ModelSpec, ProtocolError, RequestId,
@@ -23,6 +23,41 @@ use voxa_speech_transport::{
 
 /// Default engine used by the standalone worker executable.
 pub type DefaultEngine = MockEngine;
+
+/// Observable model lifecycle owned by the worker.
+///
+/// The protocol exposes `Loading` and `Ready` as `model_loading` and
+/// `model_ready` events, `Unloaded` as `model_unloaded`, and a load failure as
+/// a terminal `error` event. The worker keeps the model state explicit so a
+/// failed load, duplicate load or rejected unload cannot leave it claiming a
+/// model that the engine is not actually serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelState {
+    /// No model is resident.
+    Unloaded,
+    /// A load or replacement is in progress for the named model.
+    Loading(ModelSpec),
+    /// The named model is verified and ready for transcription.
+    Ready(ModelSpec),
+    /// The last load attempt for the named model failed. No model is usable
+    /// until a later load succeeds or an explicit unload resets the state.
+    Failed(ModelSpec),
+}
+
+impl ModelState {
+    /// The model associated with this lifecycle state, if any.
+    pub const fn model(&self) -> Option<&ModelSpec> {
+        match self {
+            Self::Unloaded => None,
+            Self::Loading(model) | Self::Ready(model) | Self::Failed(model) => Some(model),
+        }
+    }
+
+    /// True only when a model is verified and ready to accept audio.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+}
 
 /// Errors that end the worker connection. Display strings are safe for stderr:
 /// they contain frame/protocol codes and version ranges, never payload bytes,
@@ -66,7 +101,7 @@ struct ActiveAudio {
 /// One worker connection. The engine lives for the life of the worker process.
 pub struct Worker<E: SpeechEngine> {
     engine: E,
-    loaded: Option<ModelSpec>,
+    model: ModelState,
     active: Option<(RequestId, ActiveAudio)>,
     finished: HashSet<RequestId>,
 }
@@ -75,10 +110,17 @@ impl<E: SpeechEngine> Worker<E> {
     pub fn new(engine: E) -> Self {
         Self {
             engine,
-            loaded: None,
+            model: ModelState::Unloaded,
             active: None,
             finished: HashSet::new(),
         }
+    }
+
+    /// Current model lifecycle state. Loading and Failed are terminal only
+    /// through the protocol events emitted by the request that caused them;
+    /// callers can inspect the settled state directly as well.
+    pub const fn model_state(&self) -> &ModelState {
+        &self.model
     }
 
     /// Serve one connection until the parent closes stdin or sends a malformed
@@ -187,6 +229,7 @@ impl<E: SpeechEngine> Worker<E> {
         if self.active.is_some() {
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
+        self.model = ModelState::Loading(model.clone());
         write_event(
             output,
             &Event::ModelLoading {
@@ -199,15 +242,17 @@ impl<E: SpeechEngine> Worker<E> {
                 if metadata.sample_rate_hz != AudioFormat::SAMPLE_RATE_HZ
                     || metadata.channels != voxa_speech_engine::CHANNELS
                 {
-                    self.loaded = None;
+                    // A model that reports an incompatible native format must
+                    // never be left resident or reported as ready.
                     let _ = self.engine.unload_model();
+                    self.model = ModelState::Failed(model.clone());
                     return self.terminal(
                         request_id,
                         TerminalError::UnsupportedModel { model },
                         output,
                     );
                 }
-                self.loaded = Some(model.clone());
+                self.model = ModelState::Ready(model.clone());
                 self.finished.insert(request_id);
                 write_event(
                     output,
@@ -219,7 +264,13 @@ impl<E: SpeechEngine> Worker<E> {
                 )
             }
             Err(error) => {
-                self.loaded = None;
+                // Some engine errors (for example an unknown model) leave a
+                // previously loaded idle model intact. Release it so the
+                // failed replacement cannot masquerade as a ready model.
+                if matches!(self.engine.lifecycle(), EngineLifecycle::Ready(_)) {
+                    let _ = self.engine.unload_model();
+                }
+                self.model = ModelState::Failed(model.clone());
                 self.terminal(request_id, engine_error(error, &model), output)
             }
         }
@@ -234,20 +285,24 @@ impl<E: SpeechEngine> Worker<E> {
             return self.terminal(request_id, TerminalError::RequestAlreadyFinished, output);
         }
         if self.active.is_some() {
+            // Rejecting an unload during active work must leave the resident
+            // model and the active request untouched.
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
         let model = self
-            .loaded
-            .clone()
+            .model
+            .model()
+            .cloned()
             .unwrap_or(ModelSpec::ParakeetUnifiedEnglish);
         match self.engine.unload_model() {
             Ok(()) => {
-                self.loaded = None;
+                self.model = ModelState::Unloaded;
                 self.finished.insert(request_id);
                 write_event(output, &Event::ModelUnloaded { request_id })
             }
             Err(error) => {
-                self.loaded = None;
+                // Failed unloads leave the previous model state intact when
+                // the engine still owns that model.
                 self.terminal(request_id, engine_error(error, &model), output)
             }
         }
@@ -278,7 +333,7 @@ impl<E: SpeechEngine> Worker<E> {
                 output,
             );
         }
-        if self.loaded.as_ref() != Some(&model) {
+        if !matches!(&self.model, ModelState::Ready(loaded) if loaded == &model) {
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
         let request = TranscriptionRequest::new(engine_model(&model), options.live_preview)
@@ -818,6 +873,482 @@ mod tests {
                 Event::Error {
                     request_id: id(10),
                     error: TerminalError::UnknownRequest,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_loads_replace_an_idle_model_and_keep_readiness_explicit() {
+        let mut worker = Worker::new(MockEngine::new());
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        for command in [
+            Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+            Command::LoadModel {
+                request_id: id(2),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+            Command::LoadModel {
+                request_id: id(3),
+                model: ModelSpec::WhisperBase,
+                unload_after_minutes: None,
+            },
+            // Reusing a completed request ID is rejected and must not disturb
+            // the currently ready model.
+            Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+            Command::UnloadModel { request_id: id(4) },
+        ] {
+            write_command(&mut input, &command).unwrap();
+        }
+        let mut output = Vec::new();
+        worker.serve(&mut input.as_slice(), &mut output).unwrap();
+        assert_eq!(
+            events(&output),
+            [
+                Event::ModelLoading {
+                    request_id: id(1),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(1),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
+                },
+                Event::ModelLoading {
+                    request_id: id(2),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(2),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
+                },
+                Event::ModelLoading {
+                    request_id: id(3),
+                    model: ModelSpec::WhisperBase,
+                },
+                Event::ModelReady {
+                    request_id: id(3),
+                    model: ModelSpec::WhisperBase,
+                    audio: AudioFormat::CANONICAL,
+                },
+                Event::Error {
+                    request_id: id(1),
+                    error: TerminalError::RequestAlreadyFinished,
+                },
+                Event::ModelUnloaded { request_id: id(4) },
+            ]
+        );
+        assert_eq!(worker.model_state(), &ModelState::Unloaded);
+    }
+
+    #[test]
+    fn requests_before_readiness_and_after_unload_are_rejected() {
+        let mut worker = Worker::new(MockEngine::new());
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        write_command(
+            &mut input,
+            &Command::BeginAudio {
+                request_id: id(1),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+        )
+        .unwrap();
+        write_audio(&mut input, id(2), 1, &[0; 8]).unwrap();
+        write_command(
+            &mut input,
+            &Command::EndAudio {
+                request_id: id(3),
+                last_sequence: 0,
+            },
+        )
+        .unwrap();
+        write_command(
+            &mut input,
+            &Command::LoadModel {
+                request_id: id(4),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        )
+        .unwrap();
+        // A different model is not ready even though one model is loaded.
+        write_command(
+            &mut input,
+            &Command::BeginAudio {
+                request_id: id(5),
+                model: ModelSpec::WhisperBase,
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+        )
+        .unwrap();
+        write_command(&mut input, &Command::UnloadModel { request_id: id(6) }).unwrap();
+        write_command(
+            &mut input,
+            &Command::BeginAudio {
+                request_id: id(7),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let result = worker.serve(&mut input.as_slice(), &mut output);
+        assert!(result.is_ok(), "{result:?}");
+        let events = events(&output);
+        assert_eq!(
+            events,
+            [
+                Event::Error {
+                    request_id: id(1),
+                    error: TerminalError::NotReady,
+                },
+                Event::Error {
+                    request_id: id(2),
+                    error: TerminalError::UnknownRequest,
+                },
+                Event::Error {
+                    request_id: id(3),
+                    error: TerminalError::UnknownRequest,
+                },
+                Event::ModelLoading {
+                    request_id: id(4),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(4),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
+                },
+                Event::Error {
+                    request_id: id(5),
+                    error: TerminalError::NotReady,
+                },
+                Event::ModelUnloaded { request_id: id(6) },
+                Event::Error {
+                    request_id: id(7),
+                    error: TerminalError::NotReady,
+                },
+            ]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::AudioAccepted { .. } | Event::Final { .. }))
+        );
+        assert_eq!(worker.model_state(), &ModelState::Unloaded);
+    }
+
+    #[test]
+    fn unload_and_duplicate_load_are_rejected_during_active_work() {
+        let mut worker = Worker::new(MockEngine::new());
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        write_command(
+            &mut input,
+            &Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        )
+        .unwrap();
+        write_command(
+            &mut input,
+            &Command::BeginAudio {
+                request_id: id(2),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+        )
+        .unwrap();
+        write_command(&mut input, &Command::UnloadModel { request_id: id(3) }).unwrap();
+        write_command(
+            &mut input,
+            &Command::LoadModel {
+                request_id: id(4),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        )
+        .unwrap();
+        write_audio(&mut input, id(2), 1, &[0; 16]).unwrap();
+        write_command(
+            &mut input,
+            &Command::EndAudio {
+                request_id: id(2),
+                last_sequence: 1,
+            },
+        )
+        .unwrap();
+        write_command(&mut input, &Command::UnloadModel { request_id: id(5) }).unwrap();
+        let mut output = Vec::new();
+        let result = worker.serve(&mut input.as_slice(), &mut output);
+        assert!(result.is_ok(), "{result:?}");
+        let events = events(&output);
+        assert!(events.contains(&Event::Error {
+            request_id: id(3),
+            error: TerminalError::NotReady,
+        }));
+        assert!(events.contains(&Event::Error {
+            request_id: id(4),
+            error: TerminalError::NotReady,
+        }));
+        assert!(!events.iter().any(
+            |event| matches!(event, Event::ModelLoading { request_id, .. } if *request_id == id(4))
+        ));
+        assert!(events.contains(&Event::Final {
+            request_id: id(2),
+            text: "mock transcript: 16 samples".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 0,
+        }));
+        assert!(events.contains(&Event::ModelUnloaded { request_id: id(5) }));
+        assert_eq!(worker.model_state(), &ModelState::Unloaded);
+    }
+
+    #[test]
+    fn failed_loads_expose_failed_state_and_release_stale_readiness() {
+        let metadata = MockEngine::new()
+            .metadata(EngineModel::ParakeetUnifiedEnglish)
+            .unwrap();
+        let mut worker = Worker::new(MockEngine::new().with_models(vec![metadata]));
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        for command in [
+            Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+            // Whisper is unsupported by this configured mock runtime.
+            Command::LoadModel {
+                request_id: id(2),
+                model: ModelSpec::WhisperBase,
+                unload_after_minutes: None,
+            },
+            // The failed replacement must not leave parakeet ready.
+            Command::BeginAudio {
+                request_id: id(3),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+            // A later valid load recovers from the failed state.
+            Command::LoadModel {
+                request_id: id(4),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        ] {
+            write_command(&mut input, &command).unwrap();
+        }
+        let mut output = Vec::new();
+        worker.serve(&mut input.as_slice(), &mut output).unwrap();
+        assert_eq!(
+            events(&output),
+            [
+                Event::ModelLoading {
+                    request_id: id(1),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(1),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
+                },
+                Event::ModelLoading {
+                    request_id: id(2),
+                    model: ModelSpec::WhisperBase,
+                },
+                Event::Error {
+                    request_id: id(2),
+                    error: TerminalError::UnsupportedModel {
+                        model: ModelSpec::WhisperBase,
+                    },
+                },
+                Event::Error {
+                    request_id: id(3),
+                    error: TerminalError::NotReady,
+                },
+                Event::ModelLoading {
+                    request_id: id(4),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(4),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
+                },
+            ]
+        );
+        assert_eq!(worker.model_state(), &ModelState::Ready(parakeet()));
+
+        let mut unavailable = Worker::new(MockEngine::new().with_load_failure());
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        for command in [
+            Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+            Command::BeginAudio {
+                request_id: id(2),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+            Command::UnloadModel { request_id: id(3) },
+        ] {
+            write_command(&mut input, &command).unwrap();
+        }
+        let mut output = Vec::new();
+        unavailable
+            .serve(&mut input.as_slice(), &mut output)
+            .unwrap();
+        assert_eq!(
+            events(&output),
+            [
+                Event::ModelLoading {
+                    request_id: id(1),
+                    model: parakeet(),
+                },
+                Event::Error {
+                    request_id: id(1),
+                    error: TerminalError::ModelUnavailable,
+                },
+                // A failed load is not ready for audio.
+                Event::Error {
+                    request_id: id(2),
+                    error: TerminalError::NotReady,
+                },
+                // An explicit unload clears the failed state back to unloaded.
+                Event::ModelUnloaded { request_id: id(3) },
+            ]
+        );
+        let failed = ModelState::Failed(parakeet());
+        assert_eq!(unavailable.model_state(), &ModelState::Unloaded);
+        assert_eq!(failed.model(), Some(&parakeet()));
+        assert!(!failed.is_ready());
+        let loading = ModelState::Loading(parakeet());
+        assert_eq!(loading.model(), Some(&parakeet()));
+        assert!(!loading.is_ready());
+        assert!(ModelState::Ready(parakeet()).is_ready());
+        assert_eq!(ModelState::Unloaded.model(), None);
+    }
+
+    #[test]
+    fn worker_exposes_loading_before_ready_for_an_inspectable_engine() {
+        /// Engine wrapper that records the worker lifecycle during a load.
+        struct Observing {
+            inner: MockEngine,
+            seen: Vec<EngineLifecycle>,
+        }
+
+        impl SpeechEngine for Observing {
+            fn metadata(
+                &self,
+                model: EngineModel,
+            ) -> Result<voxa_speech_engine::ModelMetadata, EngineError> {
+                self.inner.metadata(model)
+            }
+
+            fn lifecycle(&self) -> EngineLifecycle {
+                self.inner.lifecycle()
+            }
+
+            fn load_model(
+                &mut self,
+                model: EngineModel,
+            ) -> Result<voxa_speech_engine::ModelMetadata, EngineError> {
+                self.seen.push(self.inner.lifecycle());
+                self.inner.load_model(model)
+            }
+
+            fn unload_model(&mut self) -> Result<(), EngineError> {
+                self.inner.unload_model()
+            }
+
+            fn begin_transcription(
+                &mut self,
+                request: TranscriptionRequest,
+            ) -> Result<(), EngineError> {
+                self.inner.begin_transcription(request)
+            }
+
+            fn push_audio(
+                &mut self,
+                samples: &[i16],
+            ) -> Result<Vec<voxa_speech_engine::Preview>, EngineError> {
+                self.inner.push_audio(samples)
+            }
+
+            fn finish_transcription(
+                &mut self,
+            ) -> Result<voxa_speech_engine::Transcription, EngineError> {
+                self.inner.finish_transcription()
+            }
+
+            fn cancel(&mut self) {
+                self.inner.cancel();
+            }
+        }
+
+        let mut worker = Worker::new(Observing {
+            inner: MockEngine::new(),
+            seen: Vec::new(),
+        });
+        let mut input = Vec::new();
+        write_client_hello(&mut input, &hello()).unwrap();
+        write_command(
+            &mut input,
+            &Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
+            },
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        worker.serve(&mut input.as_slice(), &mut output).unwrap();
+        assert_eq!(worker.engine.seen, [EngineLifecycle::Unloaded]);
+        assert_eq!(worker.model_state(), &ModelState::Ready(parakeet()));
+        assert_eq!(
+            events(&output),
+            [
+                Event::ModelLoading {
+                    request_id: id(1),
+                    model: parakeet(),
+                },
+                Event::ModelReady {
+                    request_id: id(1),
+                    model: parakeet(),
+                    audio: AudioFormat::CANONICAL,
                 },
             ]
         );
