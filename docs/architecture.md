@@ -64,6 +64,8 @@ On the core thread, pass dormant services to `lifecycle::Services::start` with d
 
 Call `shutdown` off the UI thread. Each service invalidates callbacks and cancels its tasks before returning an optional completion receiver. All waits share one budget. A timeout or disconnection is reported by service index and does not prevent later stop requests. Service stop hooks and destructors must return promptly. Dropping the owner without explicit shutdown still signals services in reverse order without waiting.
 
+The [macOS GPUI prototype](../crates/voxa-gpui-prototype/src/desktop.rs) owns one `ApplicationLifecycle` outside its windows. Closing a window preserves services. Reopening creates or focuses one window. Quit signals every service in reverse order before handing the completion receivers to a background task. GPUI 0.2.2 gives this task 100 ms. The synthetic child also exits on pipe EOF if the host disappears. The legacy app and speech worker are unchanged.
+
 ### Platform services
 
 The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) defines permission, shortcut, clipboard and system integration contracts. Adapters implement `Platform::probe` on their owning thread, checking the current device and desktop session without prompting. Map unavailable capabilities to actions the user can take. Recheck on use because permissions and device availability can change.
@@ -119,6 +121,7 @@ Here `A → B` means A may import B. The table lists allowed direct dependencies
 | Crate | May depend on |
 | --- | --- |
 | `voxa` (desktop binary) | `voxa-ui`, `voxa-core`, `voxa-audio`, `voxa-speech-client`, `voxa-platform` and the selected OS adapter |
+| `voxa-gpui-prototype` (opt-in lifecycle host) | `voxa-core` and macOS-only GPUI |
 | `voxa-ui` | `voxa-core` for commands and snapshots |
 | `voxa-core` | `voxa-platform` for platform contracts |
 | `voxa-platform-macos`, `voxa-platform-windows`, `voxa-platform-linux` | `voxa-platform` |

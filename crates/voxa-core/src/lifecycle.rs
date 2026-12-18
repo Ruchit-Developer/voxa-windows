@@ -32,9 +32,92 @@ pub struct StartupFailure {
     pub rollback_failures: Vec<ShutdownFailure>,
 }
 
+/// The window action required after the desktop asks to reopen the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenAction {
+    /// A window is still open; bring it forward without creating another.
+    FocusExisting,
+    /// The window was closed; create one using the existing core services.
+    CreateWindow,
+    /// The app is quitting, so a late reopen request must do nothing.
+    Ignore,
+}
+
+/// Owns the started service stack for the lifetime of the desktop session.
+/// Closing and reopening windows never restarts services. Quitting takes the
+/// services exactly once so callers can shut them down off the UI thread.
+#[must_use = "dropping the lifecycle immediately requests service shutdown"]
+pub struct ApplicationLifecycle {
+    services: Option<Services>,
+    window_open: bool,
+}
+
+impl ApplicationLifecycle {
+    pub fn new(services: Services) -> Self {
+        Self {
+            services: Some(services),
+            window_open: true,
+        }
+    }
+
+    pub fn is_window_open(&self) -> bool {
+        self.window_open && !self.is_quitting()
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.services.is_none()
+    }
+
+    /// Closing a window keeps the process and its services alive.
+    pub fn close_window(&mut self) {
+        if !self.is_quitting() {
+            self.window_open = false;
+        }
+    }
+
+    /// Reopening only recreates the window view. It never calls start again.
+    pub fn reopen_window(&mut self) -> ReopenAction {
+        if self.is_quitting() {
+            return ReopenAction::Ignore;
+        }
+        if self.window_open {
+            return ReopenAction::FocusExisting;
+        }
+        self.window_open = true;
+        ReopenAction::CreateWindow
+    }
+
+    /// Remove the service stack once. Stop hooks are requested immediately
+    /// but never waited for on this thread; return None after the first quit.
+    pub fn begin_quit(&mut self) -> Option<PendingShutdown> {
+        self.window_open = false;
+        self.services.take().map(Services::request_shutdown)
+    }
+}
+
 /// Holds only services whose startup has been attempted.
 #[must_use = "dropping the owner immediately requests shutdown"]
 pub struct Services(Vec<Box<dyn Service>>);
+
+/// Services have already received their nonblocking stop request. Waiting for
+/// completion can happen on a background thread using one shared budget.
+#[must_use = "call wait to collect shutdown failures"]
+pub struct PendingShutdown {
+    started: Instant,
+    pending: Vec<(usize, Receiver<()>)>,
+}
+
+impl PendingShutdown {
+    pub fn wait(self, budget: Duration) -> Vec<ShutdownFailure> {
+        let mut failures = Vec::new();
+        for (index, done) in self.pending {
+            if let Err(reason) = done.recv_timeout(budget.saturating_sub(self.started.elapsed())) {
+                failures.push(ShutdownFailure { index, reason });
+            }
+        }
+        failures
+    }
+}
 
 impl Services {
     /// On failure, unwind the partially started service and its dependencies
@@ -73,6 +156,20 @@ impl Services {
             }
         }
         failures
+    }
+
+    /// Ask every service to stop immediately without waiting. Stop hooks must
+    /// return promptly. Send the result to a background thread for `wait`.
+    fn request_shutdown(mut self) -> PendingShutdown {
+        let started = Instant::now();
+        let mut pending = Vec::with_capacity(self.0.len());
+        while let Some(mut service) = self.0.pop() {
+            let index = self.0.len();
+            if let Some(done) = service.request_stop() {
+                pending.push((index, done));
+            }
+        }
+        PendingShutdown { started, pending }
     }
 }
 

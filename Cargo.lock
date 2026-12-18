@@ -5961,6 +5961,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "voxa-gpui-prototype"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "voxa-core",
+]
+
+[[package]]
 name = "voxa-platform"
 version = "0.1.0"
 

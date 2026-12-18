@@ -1,0 +1,11 @@
+[package]
+name = "voxa-gpui-prototype"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+voxa-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true }

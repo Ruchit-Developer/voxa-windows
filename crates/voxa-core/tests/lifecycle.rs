@@ -182,3 +182,28 @@ fn quitting_cancels_running_work_and_returns_before_a_stalled_worker() {
     assert!(cancelled.recv_timeout(LIMIT).unwrap());
     shutdown.join().unwrap();
 }
+
+#[test]
+fn repeated_window_cycles_start_and_stop_each_service_once() {
+    use voxa_core::{ApplicationLifecycle, ReopenAction};
+    let log = Log::default();
+    let stack = Services::start(
+        vec![Box::new(Probe::new(1, &log)), Box::new(Probe::new(2, &log))],
+        LIMIT,
+    )
+    .unwrap();
+    let mut app = ApplicationLifecycle::new(stack);
+    for _ in 0..3 {
+        app.close_window();
+        assert!(!app.is_window_open());
+        assert_eq!(app.reopen_window(), ReopenAction::CreateWindow);
+        assert_eq!(app.reopen_window(), ReopenAction::FocusExisting);
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
+    }
+    let pending = app.begin_quit().unwrap();
+    assert_eq!(*log.lock().unwrap(), [1, 2, -2, -1]);
+    app.close_window();
+    assert_eq!(app.reopen_window(), ReopenAction::Ignore);
+    assert!(app.begin_quit().is_none());
+    assert!(pending.wait(LIMIT).is_empty());
+}

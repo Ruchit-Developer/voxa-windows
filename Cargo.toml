@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/voxa-core",
+    "crates/voxa-gpui-prototype",
     "crates/voxa-platform",
     "crates/voxa-platform-macos",
     "crates/voxa-platform-windows",
