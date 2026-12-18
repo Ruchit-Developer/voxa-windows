@@ -350,7 +350,12 @@ fn worker(rx: Receiver<Job>) {
                 if !options.workflow.is_empty()
                     && let Ok(json) = CString::new(options.workflow)
                     && let Some(done) = take_string(unsafe {
-                        run_workflow(output.as_ptr(), json.as_ptr(), stage == WORKFLOW_ONLY, &mut report)
+                        run_workflow(
+                            output.as_ptr(),
+                            json.as_ptr(),
+                            stage == WORKFLOW_ONLY,
+                            &mut report,
+                        )
                     })
                 {
                     output = done;
@@ -358,7 +363,11 @@ fn worker(rx: Receiver<Job>) {
                 if preview {
                     unsafe { output_preview_ready(output.as_ptr(), success, report) };
                 } else {
-                    send(Event::Polished(output, success, report & WORKFLOW_DONE != 0));
+                    send(Event::Polished(
+                        output,
+                        success,
+                        report & WORKFLOW_DONE != 0,
+                    ));
                 }
             }
             Job::Meet(file, lang, labels) => {

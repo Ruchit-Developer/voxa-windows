@@ -37,7 +37,9 @@ pub struct Output {
 fn boundary(samples: &[i16]) -> usize {
     let start = samples.len() - 5 * 16000;
     let quiet = samples[start..]
-        .chunks_exact(1600)
+        .as_chunks::<1600>()
+        .0
+        .iter()
         .enumerate()
         .min_by_key(|(_, block)| block.iter().map(|v| v.unsigned_abs() as u64).sum::<u64>())
         .unwrap()

@@ -549,8 +549,10 @@ fn ten_minutes_preserve_every_frame_across_pauses_and_continuous_speech() {
 fn local_dictation_fixture() {
     let data = fs::read("target/dictation.pcm").unwrap();
     let audio: Vec<i16> = data
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| i16::from_le_bytes(*s))
         .collect();
     let terms = vec!["Siobhan".to_owned(), "Kubernetes".to_owned()];
     for index in [CUSTOM, 1, 0] {
@@ -569,8 +571,8 @@ fn local_dictation_fixture() {
         let named = fs::read("target/name.pcm").unwrap();
         let frames = named.chunks(1280).map(|bytes| {
             let mut data = [0; 640];
-            for (slot, pair) in data.iter_mut().zip(bytes.chunks_exact(2)) {
-                *slot = i16::from_le_bytes([pair[0], pair[1]]);
+            for (slot, pair) in data.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *slot = i16::from_le_bytes(*pair);
             }
             super::Frame {
                 data,

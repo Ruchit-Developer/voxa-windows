@@ -104,6 +104,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | Change | Checks from the repository root |
 | --- | --- |
 | Rust logic | `cargo test --locked` and focused regression tests |
+| Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
 | Workspace dependencies and inference graphs | `python3 tests/dependencies.py` |
 | Recording and inference | `bash tests/dictation.sh` and, after a debug build, `VOXA_SMOKE_PREVIEW=1 ./smoke.sh` |
