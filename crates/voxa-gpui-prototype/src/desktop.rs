@@ -127,17 +127,36 @@ pub fn run() -> ExitCode {
             })
         })
         .detach();
+        let latest_preview: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let overlay_windows = windows.clone();
+        let snapshot_preview = latest_preview.clone();
         let subscription = bridge.subscribe_app(cx, move |cx, update| {
             let mut windows = overlay_windows.borrow_mut();
             match update {
                 SnapshotUpdate::Snapshot(snapshot) => {
-                    windows.sync_from_app(cx, OverlayViewState::from_snapshot(snapshot));
+                    let mut state = OverlayViewState::from_snapshot(snapshot);
+                    if state.is_active() {
+                        state.preview = snapshot_preview.borrow().clone();
+                    } else {
+                        *snapshot_preview.borrow_mut() = None;
+                    }
+                    windows.sync_from_app(cx, state);
                 }
-                SnapshotUpdate::Disconnected => windows.close(cx),
+                SnapshotUpdate::Disconnected => {
+                    *snapshot_preview.borrow_mut() = None;
+                    windows.close(cx);
+                }
             }
         });
         subscription.detach();
+        let preview_windows = windows.clone();
+        let preview_text = latest_preview;
+        let preview_subscription = bridge.subscribe_preview_app(cx, move |cx, preview| {
+            let text = preview.text().map(str::to_owned);
+            *preview_text.borrow_mut() = text.clone();
+            preview_windows.borrow_mut().set_preview(cx, text);
+        });
+        preview_subscription.detach();
         open(cx, &bridge, &windows);
     });
     ExitCode::SUCCESS

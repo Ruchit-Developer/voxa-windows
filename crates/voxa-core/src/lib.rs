@@ -16,7 +16,7 @@ pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
 pub use event::{AppEvent, InputChange};
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
-pub use preview::{Preview, PreviewPublisher, PreviewSubscription, PreviewText};
+pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
 pub use transcript::{TranscriptOutcome, TranscriptWorkflow};
 
 pub use state::{

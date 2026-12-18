@@ -5,7 +5,8 @@
 use gpui::{App, Context, Task};
 use std::sync::{Arc, Weak, mpsc::TrySendError};
 use voxa_core::{
-    AppCommand, AppState, CommandError, ModelSelection, SessionId,
+    AppCommand, AppEvent, AppState, CommandError, ModelSelection, Preview, PreviewSource,
+    SessionId, TranscriptOutcome, TranscriptWorkflow,
     dispatch::{CommandReceiver, CommandSender, command_channel},
     snapshot::{SnapshotPublisher, UiSnapshot},
 };
@@ -103,6 +104,7 @@ pub enum SnapshotUpdate {
 pub struct AppBridge {
     commands: CommandSender,
     publisher: Weak<SnapshotPublisher>,
+    preview: PreviewSource,
 }
 
 impl AppBridge {
@@ -199,6 +201,24 @@ impl AppBridge {
         });
         BridgeSubscription { _task: task }
     }
+
+    /// Subscribe at the application level to display-only preview updates.
+    /// The callback runs on the GPUI foreground thread and stops on shutdown.
+    pub fn subscribe_preview_app(
+        &self,
+        cx: &App,
+        mut on_update: impl FnMut(&mut App, Preview) + 'static,
+    ) -> BridgeSubscription {
+        let mut subscription = self.preview.subscribe();
+        let task = cx.spawn(async move |cx| {
+            while let Some(preview) = subscription.changed().await {
+                if cx.update(|cx| on_update(cx, preview)).is_err() {
+                    return;
+                }
+            }
+        });
+        BridgeSubscription { _task: task }
+    }
 }
 
 /// Keeps one view's snapshot listener alive. Dropping it cancels the
@@ -220,6 +240,7 @@ impl BridgeSubscription {
 pub struct AppOwner {
     receiver: CommandReceiver,
     state: AppState,
+    workflow: TranscriptWorkflow,
     publisher: Arc<SnapshotPublisher>,
 }
 
@@ -229,15 +250,18 @@ impl AppOwner {
     pub fn create() -> (Self, AppBridge) {
         let (commands, receiver) = command_channel();
         let state = AppState::default();
+        let workflow = TranscriptWorkflow::new();
         let publisher = Arc::new(SnapshotPublisher::new(&state));
         let bridge = AppBridge {
             commands,
             publisher: Arc::downgrade(&publisher),
+            preview: workflow.preview_source(),
         };
         (
             Self {
                 receiver,
                 state,
+                workflow,
                 publisher,
             },
             bridge,
@@ -253,16 +277,46 @@ impl AppOwner {
             .map(|_| ())
     }
 
+    /// The active recording session, if any. Used to correlate service
+    /// notifications with the session allocated by the core.
+    #[allow(dead_code)] // Wired to speech/capture services in subsequent issues.
+    pub fn active_session(&self) -> Option<SessionId> {
+        self.state.active_session()
+    }
+
     /// Apply one queued command and publish its snapshot. None means every
     /// command sender disconnected and queued work has drained.
     pub fn dispatch_next(&mut self) -> Option<Result<(), CommandError>> {
         let Self {
             receiver,
             state,
+            workflow,
             publisher,
         } = self;
         let publisher = publisher.as_ref();
-        receiver.dispatch_next(state, |_outcome, state| publisher.publish(state))
+        receiver.dispatch_next_with(
+            state,
+            |state, command| workflow.apply_command(state, command),
+            |_outcome, state| publisher.publish(state),
+        )
+    }
+
+    /// Route one service notification through `AppState`, preview and the
+    /// delivery gate, then publish the resulting snapshot.
+    #[allow(dead_code)] // Wired to speech/capture services in subsequent issues.
+    pub fn accept_event(&mut self, event: AppEvent) -> TranscriptOutcome {
+        let outcome = self.workflow.accept_event(&mut self.state, event);
+        self.publisher.publish(&self.state);
+        outcome
+    }
+
+    /// Confirm that the host delivered the pending final transcript for
+    /// `session`, completing the session at most once.
+    #[allow(dead_code)] // Wired to platform delivery in subsequent issues.
+    pub fn confirm_delivery(&mut self, session: SessionId) -> bool {
+        let confirmed = self.workflow.confirm_delivery(&mut self.state, session);
+        self.publisher.publish(&self.state);
+        confirmed
     }
 
     pub fn run(mut self) {

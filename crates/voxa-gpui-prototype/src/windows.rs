@@ -304,6 +304,22 @@ impl DesktopWindows {
         }
     }
 
+    /// Update display-only provisional preview text without changing the
+    /// recording phase or recreating the indicator window. Returns whether a
+    /// live overlay was updated.
+    pub fn set_preview(&mut self, cx: &mut App, preview: Option<String>) -> bool {
+        if self.state.preview == preview {
+            return self.overlay.is_some();
+        }
+        self.state.preview = preview;
+        if self.overlay.is_some() {
+            self.refresh_view(cx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remove the indicator and clear transient state.
     pub fn close(&mut self, cx: &mut App) {
         self.remove_overlay_window(cx);
@@ -822,6 +838,118 @@ mod tests {
             let windows = windows.borrow();
             assert!(windows.overlay_window().is_none());
             assert_eq!(windows.overlay_state(), &OverlayViewState::idle());
+        });
+        assert_editor_preserved(cx, editor, editor_handle);
+    }
+
+    #[gpui::test]
+    fn preview_stream_updates_overlay_and_final_delivers_once(cx: &mut TestAppContext) {
+        use crate::bridge::{AppOwner, SnapshotUpdate};
+        use std::cell::RefCell as StdRefCell;
+        use std::rc::Rc as StdRc;
+        use voxa_core::{AppCommand, AppEvent, TranscriptOutcome};
+
+        let (editor, editor_handle) = open_editor(cx);
+        let (mut owner, bridge) = AppOwner::create();
+        let windows = StdRc::new(StdRefCell::new(DesktopWindows::new(
+            OverlayCapabilities::non_activating(),
+        )));
+        let latest_preview: StdRc<StdRefCell<Option<String>>> = StdRc::new(StdRefCell::new(None));
+
+        let snapshot_windows = windows.clone();
+        let snapshot_preview = latest_preview.clone();
+        let preview_windows = windows.clone();
+        let preview_text = latest_preview.clone();
+        cx.update(|cx| {
+            let subscription = bridge.subscribe_app(cx, move |cx, update| {
+                let mut windows = snapshot_windows.borrow_mut();
+                match update {
+                    SnapshotUpdate::Snapshot(snapshot) => {
+                        let mut state = OverlayViewState::from_snapshot(snapshot);
+                        if state.is_active() {
+                            state.preview = snapshot_preview.borrow().clone();
+                        } else {
+                            *snapshot_preview.borrow_mut() = None;
+                        }
+                        windows.sync_from_app(cx, state);
+                    }
+                    SnapshotUpdate::Disconnected => windows.close(cx),
+                }
+            });
+            subscription.detach();
+            let previews = bridge.subscribe_preview_app(cx, move |cx, preview| {
+                let text = preview.text().map(str::to_owned);
+                *preview_text.borrow_mut() = text.clone();
+                preview_windows.borrow_mut().set_preview(cx, text);
+            });
+            previews.detach();
+        });
+
+        bridge
+            .dispatch_command(AppCommand::SetLiveTranscription(true))
+            .unwrap();
+        assert!(owner.dispatch_next().unwrap().is_ok());
+        bridge.dispatch_command(AppCommand::StartRecording).unwrap();
+        assert!(owner.dispatch_next().unwrap().is_ok());
+        let session = owner.active_session().expect("recording session");
+        assert_eq!(
+            owner.accept_event(AppEvent::RecordingStarted(session)),
+            TranscriptOutcome::Accepted
+        );
+        cx.run_until_parked();
+
+        let provisional = "héllo 世界";
+        assert_eq!(
+            owner.accept_event(AppEvent::Partial {
+                session,
+                sequence: 1,
+                text: provisional.to_owned(),
+            }),
+            TranscriptOutcome::Preview
+        );
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = windows.borrow();
+            let overlay = windows.overlay_window().expect("overlay open");
+            assert_eq!(
+                overlay_view_state(overlay, cx),
+                OverlayViewState::recording().with_preview(provisional)
+            );
+        });
+        assert_editor_preserved(cx, editor, editor_handle);
+
+        bridge
+            .dispatch_command(AppCommand::StopRecording(session))
+            .unwrap();
+        assert!(owner.dispatch_next().unwrap().is_ok());
+        assert_eq!(
+            owner.accept_event(AppEvent::CaptureFinalized(session)),
+            TranscriptOutcome::Accepted
+        );
+        let TranscriptOutcome::Deliver(pending) = owner.accept_event(AppEvent::Completed {
+            session,
+            text: "Héllo, world.".to_owned(),
+        }) else {
+            panic!("expected one pending delivery");
+        };
+        assert_eq!(pending.text(), "Héllo, world.");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = windows.borrow();
+            let overlay = windows.overlay_window().expect("overlay stays open");
+            let state = overlay_view_state(overlay, cx);
+            assert_eq!(state.phase, IndicatorPhase::Processing);
+            assert_eq!(state.preview, None);
+        });
+        assert_editor_preserved(cx, editor, editor_handle);
+
+        assert!(owner.confirm_delivery(session));
+        assert!(!owner.confirm_delivery(session));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = windows.borrow();
+            assert!(windows.overlay_window().is_none());
+            assert_eq!(cx.windows().len(), 1);
         });
         assert_editor_preserved(cx, editor, editor_handle);
     }

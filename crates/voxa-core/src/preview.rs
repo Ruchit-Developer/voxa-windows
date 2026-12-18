@@ -11,7 +11,7 @@ use crate::SessionId;
 use std::{
     fmt,
     future::poll_fn,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Poll, Waker},
 };
 
@@ -147,6 +147,15 @@ impl PreviewPublisher {
         }
     }
 
+    /// A cloneable, non-owning handle for a UI bridge that must subscribe
+    /// after the core owner has moved this publisher to its thread. Dropping
+    /// every source never closes the publisher.
+    pub fn source(&self) -> PreviewSource {
+        PreviewSource {
+            shared: Arc::downgrade(&self.0),
+        }
+    }
+
     /// Latest preview value. Late subscribers receive the same value.
     pub fn current(&self) -> Preview {
         self.0.lock().unwrap().latest.clone()
@@ -276,6 +285,43 @@ impl fmt::Debug for PreviewPublisher {
             .field("latest", &shared.latest)
             .field("closed", &shared.closed)
             .finish()
+    }
+}
+
+/// Cloneable non-owning access to a [`PreviewPublisher`]. A source created
+/// before the publisher is dropped still yields a closed, empty subscription.
+#[derive(Clone, Default)]
+pub struct PreviewSource {
+    shared: Weak<Mutex<Shared>>,
+}
+
+impl PreviewSource {
+    /// Latest preview value, or [`Preview::Empty`] after publisher shutdown.
+    pub fn current(&self) -> Preview {
+        self.shared
+            .upgrade()
+            .map(|shared| shared.lock().unwrap().latest.clone())
+            .unwrap_or(Preview::Empty)
+    }
+
+    /// Subscribe to preview changes. If the publisher has already closed, the
+    /// first wait returns `None` after observing the empty state.
+    pub fn subscribe(&self) -> PreviewSubscription {
+        let shared = self.shared.upgrade().unwrap_or_else(|| {
+            Arc::new(Mutex::new(Shared {
+                latest: Preview::Empty,
+                active_session: None,
+                last_session: None,
+                last_sequence: 0,
+                closed: true,
+                waiters: Vec::new(),
+            }))
+        });
+        PreviewSubscription {
+            shared,
+            seen: None,
+            key: Arc::new(()),
+        }
     }
 }
 

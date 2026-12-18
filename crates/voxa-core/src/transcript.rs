@@ -11,7 +11,7 @@
 use crate::{
     AppCommand, AppError, AppEvent, AppState, CommandError, CommandOutcome, SessionId,
     delivery::{DeliveryGate, PendingDelivery},
-    preview::{Preview, PreviewPublisher, PreviewSubscription},
+    preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription},
 };
 use std::fmt;
 
@@ -60,6 +60,12 @@ impl TranscriptWorkflow {
     /// Subscribe a view to provisional preview changes without polling.
     pub fn subscribe_preview(&self) -> PreviewSubscription {
         self.previews.subscribe()
+    }
+
+    /// Cloneable non-owning handle for subscribing to preview changes after
+    /// this workflow moves to the core owner thread.
+    pub fn preview_source(&self) -> PreviewSource {
+        self.previews.source()
     }
 
     /// Final transcript waiting for host confirmation, if any.
