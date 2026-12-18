@@ -132,6 +132,49 @@ fn worker_can_load_and_transcribe_through_supervised_client() {
 }
 
 #[test]
+fn supervised_client_transcribes_complete_batch_recording_with_explicit_end() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    let ready = client
+        .load_model(ModelSpec::WhisperBase, None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(
+        ready,
+        Event::ModelReady {
+            model: ModelSpec::WhisperBase,
+            ..
+        }
+    ));
+    let sample_count = voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize + 7;
+    let samples = vec![0i16; sample_count];
+    let event = client
+        .transcribe_recording(
+            ModelSpec::WhisperBase,
+            44,
+            RecognitionOptions::default(),
+            &samples,
+        )
+        .unwrap();
+    assert!(matches!(
+        event,
+        Event::Final { ref text, duration_ms, .. }
+            if text == &format!("mock transcript: {sample_count} samples")
+                && duration_ms == sample_count as u64 * 1_000 / 16_000
+    ));
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(pid);
+}
+
+#[test]
 fn repeated_start_and_stop_leave_no_orphan_processes() {
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(20));

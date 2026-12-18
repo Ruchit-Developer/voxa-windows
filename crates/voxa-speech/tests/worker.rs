@@ -152,6 +152,242 @@ fn executable_handshakes_transcribes_with_mock_engine_and_exits_on_disconnect() 
 }
 
 #[test]
+fn executable_handles_batch_recordings_and_streaming_previews_with_one_final() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15));
+        timeout();
+    });
+    let mut child = worker()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let hello = ClientHello::new("integration").unwrap();
+    write_client_hello(&mut stdin, &hello).unwrap();
+    let reply = read_worker_hello(&mut stdout).unwrap().unwrap();
+    let mut handshake = Handshake::new();
+    handshake.offer_client_hello(hello).unwrap();
+    assert_eq!(handshake.accept_worker_hello(reply), Ok(1));
+
+    // Batch-only Whisper model: a complete recording split into ordered PCM
+    // chunks plus an explicit end marker yields acknowledgements, no previews
+    // and exactly one final response.
+    write_command(
+        &mut stdin,
+        &Command::LoadModel {
+            request_id: id(1),
+            model: ModelSpec::WhisperBase,
+            unload_after_minutes: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelLoading {
+            request_id: id(1),
+            model: ModelSpec::WhisperBase,
+        })
+    );
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelReady {
+            request_id: id(1),
+            model: ModelSpec::WhisperBase,
+            audio: AudioFormat::CANONICAL,
+        })
+    );
+    write_command(
+        &mut stdin,
+        &Command::BeginAudio {
+            request_id: id(2),
+            model: ModelSpec::WhisperBase,
+            session_id: 12,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::AudioAccepted {
+            request_id: id(2),
+            format: AudioFormat::CANONICAL,
+        })
+    );
+    let complete: Vec<i16> = (0..(voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize + 4))
+        .map(|index| index as i16)
+        .collect();
+    for (index, chunk) in complete
+        .chunks(voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize)
+        .enumerate()
+    {
+        let sequence = index as u32 + 1;
+        write_audio(&mut stdin, id(2), sequence, chunk).unwrap();
+        assert_eq!(
+            read_event(&mut stdout).unwrap(),
+            Some(Event::AudioAck {
+                request_id: id(2),
+                sequence,
+                samples: chunk.len() as u32,
+            })
+        );
+        // Batch-only models never emit previews while audio is streaming;
+        // the next event is the acknowledgement read above.
+    }
+    write_command(
+        &mut stdin,
+        &Command::EndAudio {
+            request_id: id(2),
+            last_sequence: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Final {
+            request_id: id(2),
+            text: format!(
+                "mock transcript: {} samples",
+                voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize + 4
+            ),
+            model: ModelSpec::WhisperBase,
+            language: LanguageHint::auto(),
+            duration_ms: (voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize + 4) as u64 * 1_000
+                / 16_000,
+            finalization_ms: 0,
+        })
+    );
+    // No extra response for the completed recording.
+    write_command(&mut stdin, &Command::Ping { request_id: id(3) }).unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Pong { request_id: id(3) })
+    );
+
+    // Streaming model: previews arrive in order and exactly one final follows
+    // the explicit end marker.
+    write_command(
+        &mut stdin,
+        &Command::LoadModel {
+            request_id: id(4),
+            model: parakeet(),
+            unload_after_minutes: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelLoading {
+            request_id: id(4),
+            model: parakeet(),
+        })
+    );
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::ModelReady {
+            request_id: id(4),
+            model: parakeet(),
+            audio: AudioFormat::CANONICAL,
+        })
+    );
+    write_command(
+        &mut stdin,
+        &Command::BeginAudio {
+            request_id: id(5),
+            model: parakeet(),
+            session_id: 13,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions {
+                live_preview: true,
+                ..RecognitionOptions::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::AudioAccepted {
+            request_id: id(5),
+            format: AudioFormat::CANONICAL,
+        })
+    );
+    let mut preview_sequences = Vec::new();
+    for sequence in 1..=3u32 {
+        write_audio(&mut stdin, id(5), sequence, &[0; 80]).unwrap();
+        assert_eq!(
+            read_event(&mut stdout).unwrap(),
+            Some(Event::AudioAck {
+                request_id: id(5),
+                sequence,
+                samples: 80,
+            })
+        );
+        match read_event(&mut stdout).unwrap() {
+            Some(Event::Partial {
+                request_id,
+                sequence,
+                ..
+            }) => {
+                assert_eq!(request_id, id(5));
+                preview_sequences.push(sequence);
+            }
+            other => panic!("expected ordered partial preview, got {other:?}"),
+        }
+    }
+    assert_eq!(preview_sequences, [1, 2, 3]);
+    write_command(
+        &mut stdin,
+        &Command::EndAudio {
+            request_id: id(5),
+            last_sequence: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Final {
+            request_id: id(5),
+            text: "mock transcript: 240 samples".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 15,
+            finalization_ms: 0,
+        })
+    );
+    write_command(&mut stdin, &Command::Ping { request_id: id(6) }).unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Pong { request_id: id(6) })
+    );
+
+    // Repeating the end marker for a completed recording is harmless and must
+    // never emit a second final.
+    write_command(
+        &mut stdin,
+        &Command::EndAudio {
+            request_id: id(5),
+            last_sequence: 3,
+        },
+    )
+    .unwrap();
+    write_command(&mut stdin, &Command::Ping { request_id: id(7) }).unwrap();
+    assert_eq!(
+        read_event(&mut stdout).unwrap(),
+        Some(Event::Pong { request_id: id(7) })
+    );
+
+    drop(stdin);
+    assert!(read_event(&mut stdout).unwrap().is_none());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
 fn executable_exits_cleanly_on_empty_parent_disconnect() {
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(15));
