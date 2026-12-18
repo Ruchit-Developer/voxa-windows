@@ -1,7 +1,8 @@
 //! Service notifications for the serial owner of AppState. The supervisor
 //! must discard responses from obsolete worker attempts within a session.
-//! No event performs delivery. Only an accepted completion may enter the
-//! separate cleanup and destination verification path.
+//! No event performs delivery. Only an accepted completion moves the active
+//! session into the delivery phase for the separate destination verification
+//! path, and only an accepted delivery returns it to idle.
 
 use crate::{AppError, AppState, RecordingState, SessionId};
 
@@ -18,6 +19,9 @@ pub enum InputChange {
 pub enum AppEvent {
     /// Capture acknowledged the start command for this session.
     RecordingStarted(SessionId),
+    /// Capture finished finalizing audio after stop and the stream is ready for
+    /// inference.
+    CaptureFinalized(SessionId),
     /// Display only. Sequence numbers start at one and may skip values
     /// when the producer coalesces previews.
     Partial {
@@ -25,10 +29,13 @@ pub enum AppEvent {
         sequence: u64,
         text: String,
     },
+    /// Inference produced the final transcript for the active session.
     Completed {
         session: SessionId,
         text: String,
     },
+    /// Delivery committed the accepted transcript for the active session.
+    Delivered(SessionId),
     Failed {
         session: SessionId,
         error: AppError,
@@ -60,7 +67,9 @@ impl AppState {
                 }
                 self.last_preview = Some(*sequence);
             }
-            AppEvent::Completed { session, .. } => self.complete_recording(*session).ok()?,
+            AppEvent::CaptureFinalized(session) => self.begin_inference(*session).ok()?,
+            AppEvent::Completed { session, .. } => self.begin_delivery(*session).ok()?,
+            AppEvent::Delivered(session) => self.complete_delivery(*session).ok()?,
             AppEvent::Failed { session, error } => self.fail_recording(*session, *error).ok()?,
             AppEvent::InputChanged(_) => {}
         }

@@ -45,10 +45,24 @@ fn capture_then_ordered_previews_then_exactly_one_final() {
     }
     state.apply_command(StopRecording(id)).unwrap();
     assert!(state.accept_event(preview(id, 4)).is_none());
+    assert!(state.accept_event(complete(id)).is_none());
+    assert!(matches!(
+        state.accept_event(CaptureFinalized(id)),
+        Some(CaptureFinalized(value)) if value == id
+    ));
     assert!(
         matches!(state.accept_event(complete(id)),Some(Completed{session,text}) if session == id && text == "synthetic")
     );
+    assert_eq!(
+        state.recording(),
+        RecordingState::Delivering { session: id }
+    );
     assert!(state.accept_event(complete(id)).is_none());
+    assert!(matches!(
+        state.accept_event(Delivered(id)),
+        Some(Delivered(value)) if value == id
+    ));
+    assert!(state.accept_event(Delivered(id)).is_none());
     assert_eq!(state.recording(), RecordingState::Idle);
 }
 
@@ -70,6 +84,8 @@ fn cancelled_results_cannot_affect_the_next_session() {
     state.apply_command(StopRecording(new)).unwrap();
     let before = state.clone();
     assert!(state.accept_event(complete(old)).is_none());
+    assert!(state.accept_event(CaptureFinalized(old)).is_none());
+    assert!(state.accept_event(Delivered(old)).is_none());
     assert!(
         state
             .accept_event(Failed {
@@ -79,7 +95,10 @@ fn cancelled_results_cannot_affect_the_next_session() {
             .is_none()
     );
     assert_eq!(state, before);
+    assert!(state.accept_event(CaptureFinalized(new)).is_some());
     assert!(state.accept_event(complete(new)).is_some());
+    assert!(state.accept_event(complete(old)).is_none());
+    assert!(state.accept_event(Delivered(new)).is_some());
 }
 
 #[test]
@@ -116,5 +135,14 @@ fn preview_off_still_allows_batch_completion() {
     state.accept_event(RecordingStarted(id)).unwrap();
     assert!(state.accept_event(preview(id, 1)).is_none());
     state.apply_command(StopRecording(id)).unwrap();
+    assert!(matches!(
+        state.accept_event(CaptureFinalized(id)),
+        Some(CaptureFinalized(value)) if value == id
+    ));
     assert!(state.accept_event(complete(id)).is_some());
+    assert!(matches!(
+        state.accept_event(Delivered(id)),
+        Some(Delivered(value)) if value == id
+    ));
+    assert_eq!(state.recording(), RecordingState::Idle);
 }

@@ -31,7 +31,19 @@ fn recording_lifecycle_is_deterministic_and_ids_are_unique() {
         RecordingState::Finalizing { session: first }
     );
 
-    assert_eq!(state.complete_recording(first), Ok(()));
+    assert_eq!(state.begin_inference(first), Ok(()));
+    assert_eq!(
+        state.recording(),
+        RecordingState::Inferring { session: first }
+    );
+
+    assert_eq!(state.begin_delivery(first), Ok(()));
+    assert_eq!(
+        state.recording(),
+        RecordingState::Delivering { session: first }
+    );
+
+    assert_eq!(state.complete_delivery(first), Ok(()));
     assert_eq!(state.recording(), RecordingState::Idle);
     assert_eq!(state.active_session(), None);
 
@@ -95,9 +107,11 @@ fn stale_results_are_rejected_without_mutating_state() {
     assert_eq!(state.error(), None);
 
     assert_eq!(state.stop_recording(second), Ok(()));
+    assert_eq!(state.begin_inference(second), Ok(()));
+    assert_eq!(state.begin_delivery(second), Ok(()));
     assert_eq!(state.complete_recording(second), Ok(()));
     assert_eq!(
-        state.complete_recording(first),
+        state.complete_delivery(first),
         Err(StateError::StaleSession {
             active: None,
             received: first,
