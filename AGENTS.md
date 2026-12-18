@@ -48,7 +48,8 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Area | Read first |
 | --- | --- |
 | Portable session state, commands, tasks and lifecycle | [voxa-core](crates/voxa-core/src/lib.rs) |
-| Portable microphone capture contract and test signal | [voxa-audio](crates/voxa-audio/src/lib.rs), [capture tests](crates/voxa-audio/tests/capture.rs) |
+| Portable microphone capture contract, input devices and test signal | [voxa-audio](crates/voxa-audio/src/lib.rs), [devices](crates/voxa-audio/src/devices.rs), [capture tests](crates/voxa-audio/tests/capture.rs), [device tests](crates/voxa-audio/tests/devices.rs) |
+| Main-process recording session ownership and lifecycle | [session](crates/voxa-audio/src/session.rs), [session tests](crates/voxa-audio/tests/sessions.rs) |
 | Platform contracts and capability probes | [voxa-platform](crates/voxa-platform/src/lib.rs), [mock tests](crates/voxa-platform/tests/platform.rs) |
 | Session, audio handoff and UI events | [main.rs](src/main.rs), [indicator.rs](src/indicator.rs), [mac.m](src/mac.m) |
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
