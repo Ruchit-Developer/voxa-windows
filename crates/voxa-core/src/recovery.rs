@@ -14,6 +14,7 @@ use crate::{
     SessionId, TranscriptOutcome, TranscriptWorkflow,
     delivery::PendingDelivery,
     preview::{Preview, PreviewSource, PreviewSubscription},
+    protection::{BlockedDelivery, DestinationState},
 };
 use std::fmt;
 
@@ -253,6 +254,9 @@ pub enum RecoveryOutcome {
     Preview,
     /// A final transcript is ready for one host delivery attempt.
     Deliver(PendingDelivery),
+    /// A final transcript was accepted but destination protection blocked
+    /// automatic delivery. The host may offer an explicit manual fallback.
+    Blocked(BlockedDelivery),
     /// Host-confirmed delivery completed the session.
     Delivered(SessionId),
     /// A fresh attempt was started for the active session.
@@ -356,6 +360,17 @@ impl<A: RetainedAudio> RecoveryWorkflow<A> {
     /// Read-only access to the wrapped transcript workflow.
     pub fn transcript(&self) -> &TranscriptWorkflow {
         &self.transcript
+    }
+
+    /// Report the destination state captured at recording start or rechecked
+    /// before previews/final delivery. Protection applies to recovery retries
+    /// and the single final delivery.
+    pub fn observe_destination(
+        &mut self,
+        session: SessionId,
+        destination: DestinationState,
+    ) -> bool {
+        self.transcript.observe_destination(session, destination)
     }
 
     /// Safe status snapshot with no audio or transcript contents.
@@ -734,6 +749,7 @@ impl<A: RetainedAudio> RecoveryWorkflow<A> {
                 );
                 match outcome {
                     TranscriptOutcome::Preview => RecoveryOutcome::Preview,
+                    TranscriptOutcome::Accepted => RecoveryOutcome::Accepted,
                     TranscriptOutcome::Rejected => RecoveryOutcome::Rejected,
                     _ => RecoveryOutcome::Rejected,
                 }
@@ -778,6 +794,16 @@ impl<A: RetainedAudio> RecoveryWorkflow<A> {
                     .accept_event(state, AppEvent::Completed { session, text });
                 match outcome {
                     TranscriptOutcome::Deliver(pending) => RecoveryOutcome::Deliver(pending),
+                    TranscriptOutcome::Blocked(blocked) => {
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.session == session)
+                        {
+                            self.active = None;
+                        }
+                        RecoveryOutcome::Blocked(blocked)
+                    }
                     _ => RecoveryOutcome::Rejected,
                 }
             }
@@ -992,6 +1018,7 @@ impl<A: RetainedAudio> RecoveryWorkflow<A> {
             TranscriptOutcome::Accepted => RecoveryOutcome::Accepted,
             TranscriptOutcome::Preview => RecoveryOutcome::Preview,
             TranscriptOutcome::Deliver(pending) => RecoveryOutcome::Deliver(pending),
+            TranscriptOutcome::Blocked(blocked) => RecoveryOutcome::Blocked(blocked),
             TranscriptOutcome::Delivered(session) => RecoveryOutcome::Delivered(session),
         }
     }

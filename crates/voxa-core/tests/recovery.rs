@@ -904,3 +904,69 @@ fn replay_failure_fails_safely_and_attempt_debug_redacts_text() {
     let diagnostics_debug = format!("{:?}", harness.workflow.diagnostics());
     assert!(!diagnostics_debug.contains(SECRET));
 }
+
+#[test]
+fn protected_destination_suppresses_recovery_previews_and_blocks_delivery() {
+    use voxa_core::protection::DestinationState;
+
+    let mut harness = Harness::new(1);
+    let session = harness.start();
+    assert!(
+        harness
+            .workflow
+            .observe_destination(session, DestinationState::Protected)
+    );
+    let attempt = harness.start_attempt(session);
+    assert_eq!(
+        harness.workflow.append_audio(
+            &mut harness.state,
+            session,
+            &[1, 2, 3],
+            &mut harness.backend
+        ),
+        RecoveryOutcome::Accepted
+    );
+    assert_eq!(
+        harness.attempt_event(AttemptEvent::Partial {
+            attempt,
+            session,
+            sequence: 1,
+            text: "secret provisional".into(),
+        }),
+        RecoveryOutcome::Accepted
+    );
+    assert!(harness.workflow.preview().is_empty());
+
+    harness
+        .workflow
+        .apply_command(
+            &mut harness.state,
+            AppCommand::StopRecording(session),
+            &mut harness.backend,
+        )
+        .unwrap();
+    assert_eq!(
+        harness.event(AppEvent::CaptureFinalized(session)),
+        RecoveryOutcome::Accepted
+    );
+    let RecoveryOutcome::Blocked(blocked) = harness.attempt_event(AttemptEvent::Final {
+        attempt,
+        session,
+        text: "protected final".into(),
+    }) else {
+        panic!("expected protected delivery to be blocked");
+    };
+    assert_eq!(
+        blocked.fallback(),
+        voxa_core::protection::Blocked::ProtectedDestination.fallback()
+    );
+    assert_eq!(blocked.text(), "protected final");
+    assert!(harness.workflow.preview().is_empty());
+    assert_eq!(harness.workflow.pending_delivery(), None);
+    assert_eq!(harness.retention.samples(session), Vec::<i16>::new());
+    assert!(
+        !harness
+            .workflow
+            .confirm_delivery(&mut harness.state, session)
+    );
+}
