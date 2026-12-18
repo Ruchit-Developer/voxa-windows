@@ -26,6 +26,7 @@
 //! includes audio samples or filesystem paths.
 
 use std::{
+    collections::HashMap,
     fmt, fs,
     fs::{File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -35,7 +36,10 @@ use std::{
 };
 
 use crate::{CANONICAL_SAMPLE_RATE_HZ, CaptureFrame, MAX_FRAME_SAMPLES};
-use voxa_core::Frame;
+use voxa_core::{
+    Frame, SessionId,
+    recovery::{RetainError, RetainedAudio},
+};
 
 /// Bytes per canonical signed 16-bit sample.
 pub const BYTES_PER_SAMPLE: u64 = 2;
@@ -479,6 +483,51 @@ impl RecordingRetention {
         })
     }
 
+    /// Replay audio retained so far while the recording is still open.
+    ///
+    /// Flushes buffered writes, then opens a read snapshot of all appended
+    /// samples without sealing. Later appends remain possible, so a worker
+    /// can fail and retry mid-recording while capture continues. A sealed
+    /// recording replays the same way.
+    pub fn replay_live(&mut self) -> Result<RetentionReplay<'_>, RetentionError> {
+        self.replay_live_at(Instant::now())
+    }
+
+    /// Replay current retained audio at an explicit time, failing closed
+    /// after the configured recovery window.
+    pub fn replay_live_at(&mut self, now: Instant) -> Result<RetentionReplay<'_>, RetentionError> {
+        match self.state {
+            State::Recording => {
+                let Some(writer) = self.writer.as_mut() else {
+                    self.state = State::Failed(io::ErrorKind::BrokenPipe);
+                    return Err(RetentionError::Io(io::ErrorKind::BrokenPipe));
+                };
+                if let Err(error) = writer.flush() {
+                    self.state = State::Failed(error.kind());
+                    return Err(error.into());
+                }
+            }
+            State::Sealed => {}
+            State::Failed(kind) => return Err(RetentionError::Io(kind)),
+            State::Cleaned => return Err(RetentionError::Cleaned),
+        }
+        if self.is_expired_at(now) {
+            return Err(RetentionError::Expired {
+                age: self.age_at(now),
+                max_age: self.policy.max_age,
+            });
+        }
+        let file = File::open(&self.file_path)?;
+        Ok(RetentionReplay {
+            reader: BufReader::with_capacity(RETENTION_IO_BUFFER_BYTES, file),
+            total_bytes: self.retained_bytes(),
+            consumed_bytes: 0,
+            remaining_samples: self.retained_samples,
+            failed: None,
+            _retained: std::marker::PhantomData,
+        })
+    }
+
     /// Remove temporary audio and its parent temporary directory. Call after
     /// successful delivery or cancellation. Idempotent; dropping the value
     /// also attempts the same cleanup.
@@ -615,6 +664,137 @@ impl fmt::Debug for RetentionReplay<'_> {
             .field("remaining_bytes", &self.remaining_bytes())
             .field("remaining_samples", &self.remaining_samples)
             .finish_non_exhaustive()
+    }
+}
+
+/// Per-session retention store implementing the core recovery boundary.
+///
+/// Each active dictation session owns one private temporary
+/// [`RecordingRetention`] under the configured temporary root. Calling
+/// [`RetainedAudio::clear`] or dropping the store removes temporary storage.
+pub struct RecoveryAudioStore {
+    temp_root: PathBuf,
+    policy: RetentionPolicy,
+    sessions: HashMap<SessionId, RecordingRetention>,
+}
+
+impl RecoveryAudioStore {
+    /// Create an empty per-session retention store. Temporary directories are
+    /// created lazily on the first appended sample for a session.
+    pub fn new(temp_root: impl Into<PathBuf>, policy: RetentionPolicy) -> Self {
+        Self {
+            temp_root: temp_root.into(),
+            policy,
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// Retained sample count for one session.
+    pub fn retained_samples(&self, session: SessionId) -> u64 {
+        self.sessions
+            .get(&session)
+            .map_or(0, RecordingRetention::retained_samples)
+    }
+
+    /// True while a session has a retained recording.
+    pub fn contains(&self, session: SessionId) -> bool {
+        self.sessions.contains_key(&session)
+    }
+
+    /// Number of sessions currently holding retained audio.
+    pub fn active_sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Remove retained audio whose recovery window has expired at `now`.
+    /// Returns the number of sessions cleaned up.
+    pub fn cleanup_expired_at(&mut self, now: Instant) -> usize {
+        let expired: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, retention)| retention.is_expired_at(now))
+            .map(|(session, _)| *session)
+            .collect();
+        for session in &expired {
+            if let Some(mut retention) = self.sessions.remove(session) {
+                let _ = retention.cleanup();
+            }
+        }
+        expired.len()
+    }
+}
+
+impl fmt::Debug for RecoveryAudioStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecoveryAudioStore")
+            .field("active_sessions", &self.sessions.len())
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+fn map_retention_error(error: RetentionError) -> RetainError {
+    match error {
+        RetentionError::LimitExceeded(_) => RetainError::Full,
+        RetentionError::InvalidPolicy => RetainError::Unavailable,
+        RetentionError::Cleaned | RetentionError::Expired { .. } => RetainError::Missing,
+        RetentionError::NotSealed | RetentionError::Sealed => RetainError::Unavailable,
+        RetentionError::Io(_) => RetainError::Io,
+    }
+}
+
+impl RetainedAudio for RecoveryAudioStore {
+    fn append(&mut self, session: SessionId, samples: &[i16]) -> Result<(), RetainError> {
+        if let Some(retention) = self.sessions.get_mut(&session) {
+            return retention
+                .append_samples(samples)
+                .map_err(map_retention_error);
+        }
+        let mut retention =
+            RecordingRetention::start(&self.temp_root, self.policy).map_err(map_retention_error)?;
+        if let Err(error) = retention.append_samples(samples) {
+            let _ = retention.cleanup();
+            return Err(map_retention_error(error));
+        }
+        self.sessions.insert(session, retention);
+        Ok(())
+    }
+
+    fn replay(
+        &mut self,
+        session: SessionId,
+        consumer: &mut dyn FnMut(&[i16]),
+    ) -> Result<(), RetainError> {
+        let expired = self
+            .sessions
+            .get(&session)
+            .ok_or(RetainError::Missing)?
+            .is_expired_at(Instant::now());
+        if expired {
+            if let Some(mut retention) = self.sessions.remove(&session) {
+                let _ = retention.cleanup();
+            }
+            return Err(RetainError::Missing);
+        }
+        let retention = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(RetainError::Missing)?;
+        let mut replay = retention.replay_live().map_err(map_retention_error)?;
+        loop {
+            match replay.next_chunk() {
+                Ok(Some(frame)) => consumer(&frame.data[..frame.len]),
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(map_retention_error(error)),
+            }
+        }
+    }
+
+    fn clear(&mut self, session: SessionId) {
+        if let Some(mut retention) = self.sessions.remove(&session) {
+            let _ = retention.cleanup();
+        }
     }
 }
 

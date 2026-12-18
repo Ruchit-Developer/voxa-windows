@@ -460,3 +460,91 @@ fn time_bounds_are_deterministic_and_replay_is_streaming() {
     retention.cleanup().unwrap();
     fixture.assert_empty();
 }
+
+#[test]
+fn recovery_store_replays_live_audio_and_cleans_up_per_session() {
+    use voxa_audio::RecoveryAudioStore;
+    use voxa_core::{AppState, recovery::RetainedAudio};
+
+    let fixture = Fixture::new();
+    let mut app = AppState::default();
+    let session = app.begin_recording().unwrap();
+    let mut store = RecoveryAudioStore::new(
+        &fixture.root,
+        policy_with_samples(1_000, Duration::from_secs(60)),
+    );
+    store.append(session, &[1, 2, 3]).unwrap();
+    let mut replayed = Vec::new();
+    store
+        .replay(session, &mut |chunk| replayed.extend_from_slice(chunk))
+        .unwrap();
+    assert_eq!(replayed, vec![1, 2, 3]);
+    assert_eq!(store.retained_samples(session), 3);
+
+    // Live replay flushes but does not seal, so capture can keep appending.
+    store.append(session, &[4, 5]).unwrap();
+    let mut replayed = Vec::new();
+    store
+        .replay(session, &mut |chunk| replayed.extend_from_slice(chunk))
+        .unwrap();
+    assert_eq!(replayed, vec![1, 2, 3, 4, 5]);
+    assert_eq!(store.retained_samples(session), 5);
+    assert!(store.contains(session));
+    assert_eq!(store.active_sessions(), 1);
+
+    store.clear(session);
+    assert!(!store.contains(session));
+    assert_eq!(store.retained_samples(session), 0);
+    fixture.assert_empty();
+}
+
+#[test]
+fn recovery_store_enforces_limits_and_cleans_expired_storage() {
+    use voxa_audio::RecoveryAudioStore;
+    use voxa_core::{AppState, recovery::RetainError, recovery::RetainedAudio};
+
+    let fixture = Fixture::new();
+    let mut app = AppState::default();
+    let session = app.begin_recording().unwrap();
+    let mut store = RecoveryAudioStore::new(
+        &fixture.root,
+        policy_with_samples(4, Duration::from_millis(1)),
+    );
+    assert_eq!(
+        store.append(session, &[1, 2, 3, 4, 5]),
+        Err(RetainError::Full)
+    );
+    assert!(fixture.entries().is_empty());
+
+    store.append(session, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(store.append(session, &[5]), Err(RetainError::Full));
+    let mut replayed = Vec::new();
+    store
+        .replay(session, &mut |chunk| replayed.extend_from_slice(chunk))
+        .unwrap();
+    assert_eq!(replayed, vec![1, 2, 3, 4]);
+
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        store.cleanup_expired_at(Instant::now() + Duration::from_secs(1)),
+        1
+    );
+    assert!(!store.contains(session));
+    fixture.assert_empty();
+
+    // Replay fails closed once the retention window has expired.
+    let mut store = RecoveryAudioStore::new(
+        &fixture.root,
+        policy_with_samples(4, Duration::from_millis(1)),
+    );
+    store.append(session, &[7, 8]).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut consumed = false;
+    assert_eq!(
+        store.replay(session, &mut |_| consumed = true),
+        Err(RetainError::Missing)
+    );
+    assert!(!consumed);
+    assert!(!store.contains(session));
+    fixture.assert_empty();
+}

@@ -55,8 +55,8 @@ pub use normalize::{
 mod retention;
 pub use retention::{
     BYTES_PER_SAMPLE, DEFAULT_RECOVERY_MAX_AGE, DEFAULT_RETENTION_DURATION, NANOS_PER_SAMPLE,
-    RETENTION_IO_BUFFER_BYTES, RecordingRetention, RetentionError, RetentionLimit, RetentionLimits,
-    RetentionPolicy, RetentionReplay,
+    RETENTION_IO_BUFFER_BYTES, RecordingRetention, RecoveryAudioStore, RetentionError,
+    RetentionLimit, RetentionLimits, RetentionPolicy, RetentionReplay,
 };
 
 mod session;
