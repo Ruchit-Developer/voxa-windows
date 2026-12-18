@@ -55,6 +55,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Push-to-talk and hands-free triggers | [trigger.rs](crates/voxa-core/src/trigger.rs), [trigger tests](crates/voxa-core/tests/triggers.rs), [audio trigger tests](crates/voxa-audio/tests/triggers.rs), [hardware test](crates/voxa-audio/src/session/hardware.rs) |
 | Session, audio handoff and UI events | [main.rs](src/main.rs), [indicator.rs](src/indicator.rs), [mac.m](src/mac.m) |
 | Model verification, inference and imports | [engine.rs](src/engine.rs), [custom_model.rs](src/custom_model.rs), [import.rs](src/import.rs) |
+| Portable model downloads, verification, atomic installation and removal | [voxa-models](crates/voxa-models/src/lib.rs), [store tests](crates/voxa-models/tests/store.rs) |
 | Opt-in migration of macOS settings, model paths and history | [migrate.py](tools/migrate.py), [fixture tests](tests/migration.py) |
 | Opt-in macOS GPUI prototype | [window](crates/voxa-gpui-prototype/src/desktop.rs), [navigation and drafts](crates/voxa-gpui-prototype/src/navigation.rs), [core lifecycle](crates/voxa-core/src/lifecycle.rs) |
 | Dashboard, settings and shortcuts | [dashboard.h](src/dashboard.h), [preferences.h](src/preferences.h), [shortcuts.h](src/shortcuts.h) |
@@ -109,6 +110,7 @@ Choose checks that cover the change. See [Verification](README.md#verification) 
 | PCM normalization and resampling | `cargo test --locked -p voxa-audio --test normalize` |
 | Push-to-talk and hands-free triggers | `cargo test --locked -p voxa-core --test triggers` and `cargo test --locked -p voxa-audio --test triggers`; hardware: `cargo test --locked -p voxa-audio --lib real_microphone -- --ignored --nocapture` |
 | Local Parakeet worker inference | `cargo test --locked -p voxa-speech-engine --features parakeet --test parakeet` and `cargo test --locked -p voxa-speech --features parakeet --test parakeet`; verified fixtures: add `-- --ignored --nocapture` |
+| Model downloads, checksum verification, installation and removal | `cargo test --locked -p voxa-models` |
 | Workspace quality and formatting | `bash tests/quality.sh` |
 | Shared contracts on Linux or Windows | `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio` |
 | Cross-platform workspace CI | Workspace GitHub Actions workflow (macOS, Windows, Linux) |

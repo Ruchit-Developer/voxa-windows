@@ -116,6 +116,7 @@ manifest = parse_manifest((root / "Cargo.toml").read_text())
 REQUIRED_MEMBERS = {
     "crates/voxa-audio",
     "crates/voxa-core",
+    "crates/voxa-models",
     "crates/voxa-platform",
     "crates/voxa-platform-macos",
     "crates/voxa-platform-linux",
@@ -128,6 +129,7 @@ REQUIRED_MEMBERS = {
 }
 SHARED = {
     "voxa-audio",
+    "voxa-models",
     "voxa-speech-client",
     "voxa-speech-engine",
     "voxa-speech-protocol",
@@ -148,7 +150,7 @@ SHARED = {
     "voxa-platform",
     "voxa-platform-macos",
 }
-ROOT_DEPS = SHARED - {"voxa-audio", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-audio", "voxa-models", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
 MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
@@ -348,6 +350,21 @@ assert audio == {
     "aho-corasick",
     "memchr",
 }, audio
+
+models = packages(tree("-p", "voxa-models", "-e", "normal", "--prefix", "none"))
+assert models == {
+    "voxa-models",
+    "voxa-platform",
+    "sha2",
+    "cfg-if",
+    "cpufeatures",
+    "libc",
+    "digest",
+    "block-buffer",
+    "generic-array",
+    "typenum",
+    "crypto-common",
+}, models
 
 protocol = packages(tree("-p", "voxa-speech-protocol", "-e", "normal", "--prefix", "none"))
 transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--prefix", "none"))
