@@ -11,8 +11,20 @@
 //! [`TestSignalBackend`] uses the same path for tests and for machines without
 //! a microphone. Real OS backends select macOS Audio Queue/Core Audio, Windows
 //! WASAPI, or Linux PipeWire, PulseAudio or ALSA in that order.
+//!
+//! [`InputSelector`] maintains a passive [`InputDeviceProvider`] snapshot with
+//! system default or an explicit stable device selection. Refresh replaces the
+//! list, a disconnected explicit device stays selected but unavailable instead
+//! of silently falling back, and [`start_capture_selected`] refuses it until it
+//! reconnects or the user chooses another input.
 
 #![forbid(unsafe_code)]
+
+mod devices;
+pub use devices::{
+    InputDevice, InputDeviceId, InputDeviceProvider, InputSelection, InputSelectionStatus,
+    InputSelector, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES, MAX_INPUT_DEVICES, TestInputDevices,
+};
 
 use std::{
     fmt,
@@ -181,6 +193,10 @@ pub enum CaptureError {
     AlreadyRunning,
     /// The requested frame or stream configuration is invalid.
     InvalidConfiguration,
+    /// The selected input device is not currently connected.
+    SelectedDeviceUnavailable,
+    /// Device metadata is empty, malformed, duplicated or exceeds bounds.
+    InvalidDevice,
     /// No frame arrived before the caller's receive timeout.
     Timeout,
 }
@@ -197,6 +213,8 @@ impl fmt::Display for CaptureError {
             Self::Unsupported => f.write_str("microphone capture is unsupported on this desktop"),
             Self::AlreadyRunning => f.write_str("microphone capture is already running"),
             Self::InvalidConfiguration => f.write_str("invalid capture configuration"),
+            Self::SelectedDeviceUnavailable => f.write_str("selected microphone is not connected"),
+            Self::InvalidDevice => f.write_str("invalid microphone device metadata"),
             Self::Timeout => f.write_str("timed out waiting for a capture frame"),
         }
     }
@@ -344,6 +362,21 @@ pub trait MicrophoneCapture: Send {
         config: CaptureConfig,
         sink: CaptureSink,
     ) -> Result<CaptureSession, CaptureError>;
+
+    /// Start on an explicit selection without falling back to another device.
+    /// The default rejects explicit devices as unavailable and delegates
+    /// system default to [`Self::start`].
+    fn start_selected(
+        &mut self,
+        selection: &InputSelection,
+        config: CaptureConfig,
+        sink: CaptureSink,
+    ) -> Result<CaptureSession, CaptureError> {
+        match selection {
+            InputSelection::SystemDefault => self.start(config, sink),
+            InputSelection::Device(_) => Err(CaptureError::SelectedDeviceUnavailable),
+        }
+    }
 }
 
 /// Check permission, validate configuration and start a backend. A failed
@@ -357,6 +390,21 @@ pub fn start_capture<P: Permissions, B: MicrophoneCapture>(
     config.validate()?;
     check_microphone_permission(permissions)?;
     backend.start(config, sink)
+}
+
+/// Check permission, validate configuration and start a backend with an
+/// explicit input selection. A disconnected explicit device fails without
+/// calling the backend or falling back to system default.
+pub fn start_capture_selected<P: Permissions, B: MicrophoneCapture>(
+    permissions: &P,
+    backend: &mut B,
+    selection: &InputSelection,
+    config: CaptureConfig,
+    sink: CaptureSink,
+) -> Result<CaptureSession, CaptureError> {
+    config.validate()?;
+    check_microphone_permission(permissions)?;
+    backend.start_selected(selection, config, sink)
 }
 
 /// Deterministic test signal. It produces a low-amplitude 440 Hz sine wave so
@@ -416,6 +464,7 @@ pub struct TestSignalBackend {
     frames: Option<u64>,
     interval: Duration,
     available: bool,
+    devices: Vec<InputDevice>,
     running: Arc<AtomicBool>,
 }
 
@@ -433,6 +482,7 @@ impl TestSignalBackend {
             frames: Some(3),
             interval: Duration::from_millis(1),
             available: true,
+            devices: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -459,6 +509,38 @@ impl TestSignalBackend {
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
+    }
+
+    /// Offer explicit input devices that may be selected for this backend.
+    /// System default capture still works without any listed devices.
+    pub fn with_devices(mut self, devices: impl IntoIterator<Item = InputDevice>) -> Self {
+        self.devices.clear();
+        for device in devices {
+            self.connect_device(device);
+        }
+        self
+    }
+
+    /// Attach or update one explicit input device.
+    pub fn connect_device(&mut self, device: InputDevice) {
+        if let Some(existing) = self
+            .devices
+            .iter_mut()
+            .find(|existing| existing.id() == device.id())
+        {
+            *existing = device;
+        } else {
+            self.devices.push(device);
+        }
+    }
+
+    /// Simulate a device disappearing; capture on it then fails explicitly.
+    pub fn disconnect_device(&mut self, id: &InputDeviceId) -> bool {
+        let Some(index) = self.devices.iter().position(|device| device.id() == id) else {
+            return false;
+        };
+        self.devices.remove(index);
+        true
     }
 }
 
@@ -518,6 +600,23 @@ impl MicrophoneCapture for TestSignalBackend {
             stop,
             thread: Some(thread),
         })
+    }
+
+    fn start_selected(
+        &mut self,
+        selection: &InputSelection,
+        config: CaptureConfig,
+        sink: CaptureSink,
+    ) -> Result<CaptureSession, CaptureError> {
+        match selection {
+            InputSelection::SystemDefault => self.start(config, sink),
+            InputSelection::Device(id) => {
+                if !self.devices.iter().any(|device| device.id() == id) {
+                    return Err(CaptureError::SelectedDeviceUnavailable);
+                }
+                self.start(config, sink)
+            }
+        }
     }
 }
 
