@@ -502,6 +502,19 @@ fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
 }
 
 #[cfg(unix)]
+fn process_stopped(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .trim_start()
+                    .starts_with('T')
+        })
+}
+
+#[cfg(unix)]
 fn kill_worker(pid: u32) {
     let status = Command::new("/bin/kill")
         .args(["-9", &pid.to_string()])
@@ -573,6 +586,121 @@ fn crashed_idle_worker_restarts_and_restores_ready_model() {
     let done = supervisor.request_stop().unwrap();
     assert!(done.recv_timeout(LIMIT).is_ok());
     wait_dead(pid);
+}
+
+#[cfg(unix)]
+#[test]
+fn crashing_worker_during_active_transcription_fails_request_and_restores_readiness() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = crash_restart_supervisor();
+    supervisor.start().unwrap();
+    let first_pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    let ready = client
+        .load_model(parakeet(), Some(5))
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+
+    let mut active = client
+        .begin_audio(
+            parakeet(),
+            91,
+            RecognitionOptions {
+                live_preview: true,
+                ..RecognitionOptions::default()
+            },
+        )
+        .unwrap();
+    let active_id = active.request_id();
+    active.wait_accepted().unwrap();
+    active.send_audio(&[0; 160]).unwrap();
+    assert!(matches!(
+        active.recv_timeout(LIMIT).unwrap(),
+        Event::AudioAck {
+            sequence: 1,
+            samples: 160,
+            ..
+        }
+    ));
+
+    // Kill the worker while the stream is still open. The pending session must
+    // fail as disconnected, never produce a final, and the supervisor must
+    // reap it and restore model readiness on a replacement process.
+    kill_worker(first_pid);
+    wait_dead(first_pid);
+    assert_eq!(
+        active.wait_terminal_timeout(LIMIT),
+        Err(voxa_speech_client::ClientError::Disconnected)
+    );
+    assert!(wait_for(|| {
+        supervisor.is_ready()
+            && supervisor.child_id().is_some_and(|pid| pid != first_pid)
+            && supervisor.loaded_model() == Some(parakeet())
+    }));
+    let replacement_pid = supervisor.child_id().unwrap();
+    let status = supervisor.status();
+    assert_eq!(status.state, voxa_speech_client::SupervisorState::Ready);
+    assert_eq!(status.restarts, 1);
+    assert_eq!(
+        status.last_failure,
+        Some(voxa_speech_client::WorkerFailureKind::Disconnected)
+    );
+
+    let replacement = supervisor.client().unwrap();
+    let mut next = replacement
+        .begin_audio(parakeet(), 92, RecognitionOptions::default())
+        .unwrap();
+    assert!(next.request_id() > active_id);
+    next.wait_accepted().unwrap();
+    next.send_audio(&[0; 320]).unwrap();
+    next.end_audio().unwrap();
+    assert!(matches!(
+        next.wait_terminal_timeout(LIMIT).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 320 samples"
+    ));
+    assert!(replacement.take_unmatched_events().is_empty());
+
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(replacement_pid);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_kills_a_frozen_worker_after_shutdown_grace_and_reaps_it() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let grace = Duration::from_millis(150);
+    let mut supervisor = WorkerSupervisor::new(worker_command()).with_shutdown_grace(grace);
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let stopped = Command::new("/bin/kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    assert!(wait_for(|| process_stopped(pid)));
+
+    // A stopped worker cannot observe stdin EOF, so the reaper must kill and
+    // reap it only after the configured grace period.
+    let started = std::time::Instant::now();
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "stop did not wait for the shutdown grace: {:?}",
+        started.elapsed()
+    );
+    wait_dead(pid);
+    assert!(supervisor.child_id().is_none());
+    assert!(!supervisor.is_stopping());
 }
 
 #[cfg(unix)]

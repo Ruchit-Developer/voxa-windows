@@ -3,12 +3,14 @@
 
 use std::{
     io::{BufReader, Write},
-    process::{Command as Process, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
     thread,
     time::Duration,
 };
+#[cfg(unix)]
+use voxa_speech_client::{ClientError, PipeReader, PipeWriter, SpeechClient};
 use voxa_speech_protocol::{
-    AudioFormat, ClientHello, Command, Event, Handshake, LanguageHint, ModelSpec,
+    AudioFormat, ClientHello, Command, Event, Handshake, LanguageHint, ModelPath, ModelSpec,
     RecognitionOptions, RequestId,
 };
 use voxa_speech_transport::{
@@ -30,6 +32,46 @@ fn id(value: u64) -> RequestId {
 
 fn parakeet() -> ModelSpec {
     ModelSpec::ParakeetUnifiedEnglish
+}
+
+fn handshaken_worker() -> (Child, ChildStdin, BufReader<ChildStdout>) {
+    let mut child = worker()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let hello = ClientHello::new("integration").unwrap();
+    write_client_hello(&mut stdin, &hello).unwrap();
+    let reply = read_worker_hello(&mut stdout).unwrap().unwrap();
+    let mut handshake = Handshake::new();
+    handshake.offer_client_hello(hello).unwrap();
+    assert_eq!(handshake.accept_worker_hello(reply), Ok(1));
+    (child, stdin, stdout)
+}
+
+#[cfg(unix)]
+fn process_stopped(pid: u32) -> bool {
+    Process::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .trim_start()
+                    .starts_with('T')
+        })
+}
+
+#[cfg(unix)]
+fn wait_until_stopped(pid: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !process_stopped(pid) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(process_stopped(pid), "worker {pid} did not stop");
 }
 
 #[test]
@@ -456,4 +498,193 @@ fn executable_version_and_unsupported_arguments_do_not_open_protocol() {
             "voxa-speech: unsupported invocation\nusage: voxa-speech [--version]\n"
         );
     }
+}
+
+#[test]
+fn executable_exits_on_broken_output_pipe_without_leaking_command() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15));
+        timeout();
+    });
+    let (child, mut stdin, stdout) = handshaken_worker();
+    drop(stdout);
+    let private = "/private/secret/model.gguf";
+    write_command(
+        &mut stdin,
+        &Command::LoadModel {
+            request_id: id(1),
+            model: ModelSpec::CustomGguf {
+                path: ModelPath::new(private).unwrap(),
+            },
+            unload_after_minutes: None,
+        },
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("voxa-speech: "), "{stderr:?}");
+    assert!(!stderr.contains("private"), "{stderr:?}");
+    assert!(!stderr.contains("secret"), "{stderr:?}");
+}
+
+#[test]
+fn executable_rejects_truncated_and_invalid_frames_with_safe_diagnostics() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15));
+        timeout();
+    });
+    let cases: &[(&str, &[u8])] = &[
+        ("unknown frame kind", &[0]),
+        ("truncated frame header", &[1]),
+        ("oversized control length", &[1, 0xff, 0xff, 0xff, 0xff]),
+        ("truncated PCM metadata", &[2, 14, 0, 0, 0, 1]),
+        (
+            "zero request id in audio frame",
+            &[
+                2, 16, 0, 0, 0, // PCM header, 16-byte payload
+                0, 0, 0, 0, 0, 0, 0, 0, // reserved request ID 0
+                1, 0, 0, 0, // sequence 1
+                7, 0, 0, 0, // one sample
+            ],
+        ),
+    ];
+    for (name, bytes) in cases {
+        let (child, mut stdin, mut stdout) = handshaken_worker();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert_eq!(read_event(&mut stdout).unwrap(), None, "{name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("voxa-speech: "), "{name}: {stderr:?}");
+        assert!(!stderr.contains("secret"), "{name}: {stderr:?}");
+    }
+}
+
+#[test]
+fn executable_rejects_incompatible_handshake_without_worker_hello() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15));
+        timeout();
+    });
+    let mut child = worker()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let future = ClientHello {
+        protocol_version: 2,
+        max_supported: 2,
+        client_version: "future".into(),
+    };
+    write_client_hello(&mut stdin, &future).unwrap();
+    assert!(read_worker_hello(&mut stdout).unwrap().is_none());
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "voxa-speech: incompatible speech protocol version. Peer offered 2. The supported version range is 1..=1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_times_out_paused_worker_and_discards_late_events() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15));
+        timeout();
+    });
+    let mut child = worker()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = SpeechClient::connect(
+        PipeWriter::new(stdin),
+        PipeReader::new(stdout),
+        "integration",
+    )
+    .unwrap();
+    let ready = client
+        .load_model(parakeet(), Some(5))
+        .unwrap()
+        .wait_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(ready, Event::ModelReady { .. }));
+
+    let stopped = Process::new("/bin/kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    wait_until_stopped(pid);
+
+    let mut slow = client
+        .begin_audio(parakeet(), 7, RecognitionOptions::default())
+        .unwrap();
+    let slow_id = slow.request_id();
+    assert_eq!(
+        slow.wait_accepted_timeout(Duration::from_millis(100)),
+        Err(ClientError::Timeout)
+    );
+    let resumed = Process::new("/bin/kill")
+        .args(["-CONT", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(resumed.success());
+
+    // The worker processes the cancelled request before this ping. Its late
+    // `audio_accepted` and `cancelled` replies are retained only as unmatched
+    // diagnostics and cannot satisfy another request.
+    let pong = client
+        .ping()
+        .unwrap()
+        .wait_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(pong, Event::Pong { .. }));
+    let unmatched = client.take_unmatched_events();
+    assert!(unmatched.iter().any(
+        |event| matches!(event, Event::AudioAccepted { request_id, .. } if *request_id == slow_id)
+    ));
+    assert!(
+        unmatched.iter().any(
+            |event| matches!(event, Event::Cancelled { request_id } if *request_id == slow_id)
+        )
+    );
+    assert!(
+        !unmatched
+            .iter()
+            .any(|event| matches!(event, Event::Final { .. }))
+    );
+
+    let mut next = client
+        .begin_audio(parakeet(), 8, RecognitionOptions::default())
+        .unwrap();
+    assert!(next.request_id() > slow_id);
+    next.wait_accepted_timeout(Duration::from_secs(5)).unwrap();
+    next.send_audio(&[0; 160]).unwrap();
+    next.end_audio().unwrap();
+    assert!(matches!(
+        next.wait_terminal_timeout(Duration::from_secs(5)).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 160 samples"
+    ));
+
+    drop(slow);
+    client.close();
+    drop(client);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
 }

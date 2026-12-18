@@ -1,4 +1,12 @@
-use std::{sync::mpsc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 use voxa_speech_client::{
     ClientError, CommandWriter, EventReader, RequestIdSource, SpeechClient, TransportError,
 };
@@ -1218,4 +1226,68 @@ fn pending_requests_counts_active_waits_until_completion_or_abandonment() {
     assert_eq!(mock.client.pending_requests(), 1);
     drop(dropped);
     assert_eq!(mock.client.pending_requests(), 0);
+}
+
+#[test]
+fn broken_pipe_writes_are_mapped_to_disconnected_and_close_all_handles() {
+    struct SwitchWriter {
+        broken: Arc<AtomicBool>,
+    }
+
+    impl io::Write for SwitchWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.broken.load(Ordering::Acquire) {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.broken.load(Ordering::Acquire) {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let broken = Arc::new(AtomicBool::new(false));
+    let (_events_tx, events_rx) = mpsc::channel();
+    let client = SpeechClient::connect(
+        voxa_speech_client::PipeWriter::new(SwitchWriter {
+            broken: broken.clone(),
+        }),
+        MockReader {
+            hello: Some(Ok(ProtocolWorkerHello::current("test").unwrap())),
+            events: events_rx,
+        },
+        "test",
+    )
+    .unwrap();
+    let clone = client.clone();
+    broken.store(true, Ordering::Release);
+    assert_eq!(client.ping().err(), Some(ClientError::Disconnected));
+    assert!(client.is_disconnected());
+    assert_eq!(client.closed_error(), Some(ClientError::Disconnected));
+    assert_eq!(clone.ping().err(), Some(ClientError::Disconnected));
+}
+
+#[test]
+fn transport_io_error_is_distinct_from_malformed_data() {
+    let mock = mock();
+    let _ = mock.wire.recv_timeout(Duration::from_secs(1)).unwrap();
+    let ping = mock.client.ping().unwrap();
+    mock.events
+        .send(ReadStep::Error(TransportError::Io))
+        .unwrap();
+    assert_eq!(
+        ping.wait_timeout(Duration::from_secs(1)),
+        Err(ClientError::Transport(TransportError::Io))
+    );
+    assert_eq!(
+        mock.client.closed_error(),
+        Some(ClientError::Transport(TransportError::Io))
+    );
+    assert!(mock.client.is_disconnected());
 }
