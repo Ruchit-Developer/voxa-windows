@@ -6,6 +6,7 @@ members = [
     "crates/voxa-platform-windows",
     "crates/voxa-platform-linux",
     "crates/voxa-speech",
+    "crates/voxa-speech-protocol",
 ]
 default-members = ["."]
 resolver = "3"

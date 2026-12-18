@@ -61,6 +61,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Portable workflow, vocabulary and formatting | [workflow.rs](crates/voxa-core/src/workflow.rs), [workflow tests](crates/voxa-core/tests/workflow.rs) |
 | Meetings and external clients | [meeting.rs](src/meeting.rs), [meeting_audio.h](src/meeting_audio.h), [integrations.rs](src/integrations.rs) |
 | Native build and app bundle | [Cargo.toml](Cargo.toml), [build.rs](build.rs), [build.sh](build.sh), [Info.plist](Info.plist) |
+| Speech IPC contract and fixtures | [protocol](crates/voxa-speech-protocol/src/lib.rs), [tests](crates/voxa-speech-protocol/tests/protocol.rs) |
 | Speech worker entry point | [crates/voxa-speech/src/main.rs](crates/voxa-speech/src/main.rs) |
 
 When changing a native callback, trace both ends of the Rust FFI boundary. Check ownership, pointer lifetime, thread affinity and what happens if a callback arrives during teardown. Explain safety assumptions next to unsafe code.
