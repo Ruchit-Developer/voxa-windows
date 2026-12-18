@@ -189,10 +189,15 @@ fn rpc(tools: &mut Tools, request: Value) -> Option<Value> {
     let params = &request["params"];
     let result = match request["method"].as_str()? {
         "initialize" => {
-            let version = match params["protocolVersion"].as_str() {
-                Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                _ => "2025-06-18",
-            };
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-06-18");
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"voxa","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),

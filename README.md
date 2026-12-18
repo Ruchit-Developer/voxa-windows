@@ -267,6 +267,19 @@ See the [architecture and crate dependency rules](docs/architecture.md) for the 
 
 ## Verification
 
+### Workspace quality checks
+
+Run `bash tests/quality.sh` from the repository root to check formatting, Clippy, dependency rules and the workspace test suite in one step. It runs the following commands, with `.tools/cmake/data/bin` added to `PATH` for the native legacy build:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+python3 tests/dependencies.py
+cargo test --locked --workspace
+```
+
+`rustfmt.toml` pins formatting to the 2024 edition. Formatting works on every platform; the Clippy and workspace test commands in this script require macOS and CMake in this checkout because the root legacy desktop has native targets. On other platforms, use the shared-crate checks below.
+
 Run `cargo test --locked -p voxa-core -p voxa-gpui-prototype` to check the core lifecycle, prototype child cleanup and, on macOS, dashboard shortcuts, focus and unsaved drafts.
 
 The shared `voxa-core` and `voxa-audio` crates have no native dependencies. On Linux or Windows, run `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio`; the macOS app and bundle still require Xcode and `./build.sh`.

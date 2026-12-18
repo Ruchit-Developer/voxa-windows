@@ -155,7 +155,9 @@ fn cut(
     }
     if boundary > 320000 {
         let quiet = pcm[240000..320000]
-            .chunks_exact(800)
+            .as_chunks::<800>()
+            .0
+            .iter()
             .enumerate()
             .min_by_key(|(_, chunk)| chunk.iter().map(|v| v.unsigned_abs() as u64).sum::<u64>())
             .unwrap()
@@ -196,7 +198,6 @@ pub fn run(
         family: Some(DiarizeExtension::Sortformer(SortformerDiarizeOptions {
             preset: Some(SortformerPreset::LowLatency),
         })),
-        ..Default::default()
     };
     let mut stream = diarizer.as_mut().map(|d| d.stream(&settings)).transpose()?;
     let mut pcm = Vec::new();
