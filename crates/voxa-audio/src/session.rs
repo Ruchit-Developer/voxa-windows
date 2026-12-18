@@ -15,14 +15,14 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use crate::{
-    CaptureConfig, CaptureError, CaptureFrame, CaptureReceiver, CaptureSession, InputSelection,
-    MicrophoneCapture, capture_queue, start_capture_selected,
+    CaptureConfig, CaptureError, CaptureFrame, CaptureMetrics, CaptureReceiver, CaptureSession,
+    InputSelection, MicrophoneCapture, QueueMetrics, capture_queue, start_capture_selected,
 };
 use voxa_platform::Permissions;
 
@@ -145,7 +145,7 @@ impl From<CaptureError> for SessionError {
 pub struct Recording {
     session: RecordingId,
     frames: CaptureReceiver,
-    overflowed: Arc<AtomicU64>,
+    metrics: Arc<QueueMetrics>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -180,7 +180,20 @@ impl Recording {
     /// Frames dropped because the consumer fell behind or the stream closed.
     /// The counter remains readable after the session ends.
     pub fn overflowed(&self) -> u64 {
-        self.overflowed.load(Ordering::Relaxed)
+        self.metrics.dropped()
+    }
+
+    /// Bounded-queue measurements for this recording, including queue depth,
+    /// peak depth, dropped frames and longest offer duration. Remains readable
+    /// after the session ends so callers can report loss instead of delivering
+    /// an incomplete transcript as complete.
+    pub fn metrics(&self) -> CaptureMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// True while no audio has been dropped from this recording.
+    pub fn is_intact(&self) -> bool {
+        self.metrics().is_intact()
     }
 
     // Check after receiving so a read that was already blocked when the
@@ -210,7 +223,7 @@ impl fmt::Debug for Recording {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recording")
             .field("session", &self.session)
-            .field("overflowed", &self.overflowed())
+            .field("metrics", &self.metrics())
             .finish_non_exhaustive()
     }
 }
@@ -322,7 +335,7 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
             .checked_add(1)
             .ok_or(SessionError::SessionIdsExhausted)?;
         let (sink, frames) = capture_queue(self.queue_capacity)?;
-        let overflowed = sink.overflow_handle();
+        let metrics = sink.metrics_handle();
         let capture =
             start_capture_selected(permissions, &mut self.backend, selection, self.config, sink)?;
         let session = RecordingId(next);
@@ -336,7 +349,7 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
         Ok(Recording {
             session,
             frames,
-            overflowed,
+            metrics,
             cancelled,
         })
     }
