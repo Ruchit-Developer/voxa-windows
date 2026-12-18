@@ -185,14 +185,13 @@ fn active_session_prevents_premature_idle_unload() {
 
 #[test]
 fn replacement_model_restarts_idle_timer_for_new_target() {
-    let first = hello_and_load(id(1), Some(1));
-    let mut second = Vec::new();
+    let mut first = hello_and_load(id(1), Some(1));
     write_command(
-        &mut second,
+        &mut first,
         &Command::LoadModel {
             request_id: id(2),
             model: ModelSpec::WhisperBase,
-            unload_after_minutes: Some(1),
+            unload_after_minutes: Some(15),
         },
     )
     .unwrap();
@@ -200,10 +199,12 @@ fn replacement_model_restarts_idle_timer_for_new_target() {
     write_command(&mut ping, &Command::Ping { request_id: id(3) }).unwrap();
     let reader = TimedReader::new(vec![
         (Duration::ZERO, first),
-        (Duration::from_millis(30), second),
-        (Duration::from_millis(170), ping),
+        (Duration::from_millis(700), ping),
     ]);
-    let mut worker = Worker::new(MockEngine::new()).with_idle_minute(Duration::from_millis(80));
+    // The first model's 1-minute timer would fire after 400 ms. The immediate
+    // replacement starts a fresh 15-minute timer, so a ping at 700 ms must
+    // still be answered without an idle unload.
+    let mut worker = Worker::new(MockEngine::new()).with_idle_minute(Duration::from_millis(400));
     let mut output = Vec::new();
     worker.serve_owned(reader, &mut output).unwrap();
     let events = rendered_events(&output);
@@ -227,9 +228,6 @@ fn replacement_model_restarts_idle_timer_for_new_target() {
                 request_id: id(2),
                 model: ModelSpec::WhisperBase,
                 audio: AudioFormat::CANONICAL,
-            },
-            Event::ModelUnloaded {
-                request_id: RequestId::IDLE_UNLOAD,
             },
             Event::Pong { request_id: id(3) },
         ]
