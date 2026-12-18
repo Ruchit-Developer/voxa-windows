@@ -177,7 +177,7 @@ fn test_signal_frames_are_delivered_in_order_without_blocking_the_callback() {
     )
     .expect("test signal starts");
     let started = std::time::Instant::now();
-    while sink.overflowed() == 0 && started.elapsed() < Duration::from_secs(1) {
+    while sink.overflowed() < 3 && started.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(sink.overflowed(), 3);
