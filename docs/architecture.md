@@ -2,7 +2,7 @@
 
 This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
 
-The workspace currently includes `voxa-core`, `voxa-platform` and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
+The workspace currently includes `voxa-core`, `voxa-platform`, three OS paste adapters and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. Speech IPC and the protocol and engine crates have not landed yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
 
 ## Runtime flow
 
@@ -59,7 +59,7 @@ Call `shutdown` off the UI thread. Each service invalidates callbacks and cancel
 
 The independent [voxa-platform crate](../crates/voxa-platform/src/lib.rs) defines permission, shortcut, clipboard and system integration contracts. Adapters implement `Platform::probe` on their owning thread, checking the current device and desktop session without prompting. Map unavailable capabilities to actions the user can take. Recheck on use because permissions and device availability can change.
 
-Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The legacy desktop still uses its native bridges.
+Explicit copy and temporary local staging are separate capabilities. Staging requires an exclusive lease and conditional restoration. A successful probe never verifies a paste destination. The macOS desktop retains its AppKit destination and clipboard bridges and uses the Rust Quartz gesture adapter.
 
 ### Output transformations and vocabulary
 
@@ -74,6 +74,10 @@ Saved spellings for recognition come from dictionary entries before learned entr
 Use [`voxa_platform::insertion`](../crates/voxa-platform/src/insertion.rs) to sequence delivery. `InsertionFacility::select` maps the active desktop to macOS Accessibility, Windows `SendInput`, X11 XTest or the Wayland RemoteDesktop portal. Unsupported Wayland sessions return `None` so the caller offers manual copy. Adapters capture the destination when recording starts and recheck permission, focus, modifiers and protection both before staging and immediately before posting.
 
 `insert_text` stages temporary local text through the clipboard lease, then posts exactly one native paste or insertion. Every blocked path restores the snapshot conditionally and returns a user action from `Blocked::fallback`. Never retry a paste internally. The caller keeps the returned lease and calls `finish_insertion` after the destination read grace period. `copy_manually` is an explicit user action and never runs automatically.
+
+Pair a desktop `Destination` with a matching `PasteGesture` using `NativeInsertion::new`. A destination must verify focus and protection without relying on clipboard contents. The platform must verify the native lease generation with `Clipboard::is_current`. Failure to verify either blocks the gesture. Check again before V-down on transports that post Ctrl separately. Once V-down may have reached the editor, keep the lease armed even if a reply is lost. The OS can still change focus or clipboard contents between submission and consumption.
+
+The macOS app calls `voxa-platform-macos` synchronously with a borrowed AppKit guard. Windows uses `voxa-platform-windows` for a SendInput batch. In `voxa-platform-linux`, bind XTest to the current Xlib display and layout group, or bind a GIO proxy to an existing keyboard-authorized RemoteDesktop session on its original connection. Invalidate the binding on layout or session changes. Run portal calls off the UI thread. These adapters send gestures only. Windows and Linux still need a desktop host to supply focus, clipboard and permission services. Without those services or a supported session, offer manual copy.
 
 ### Permission management
 

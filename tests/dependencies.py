@@ -111,6 +111,9 @@ manifest = parse_manifest((root / "Cargo.toml").read_text())
 REQUIRED_MEMBERS = {
     "crates/voxa-core",
     "crates/voxa-platform",
+    "crates/voxa-platform-macos",
+    "crates/voxa-platform-linux",
+    "crates/voxa-platform-windows",
     "crates/voxa-speech",
 }
 SHARED = {
@@ -127,9 +130,11 @@ SHARED = {
     "sha2",
     "transcribe-cpp",
     "voxa-core",
+    "voxa-platform",
+    "voxa-platform-macos",
 }
-ROOT_DEPS = SHARED - {"cc", "gpui", "raw-window-handle", "transcribe-cpp"}
-MACOS_DEPS = {"gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
     "calloop",
@@ -315,6 +320,10 @@ assert packages(core) == {
 for crate in ("voxa-platform", "voxa-speech"):
     output = tree("-p", crate, "-e", "normal", "--prefix", "none")
     assert packages(output) == {crate}, output
+
+for os in ("linux", "macos", "windows"):
+    adapter = "voxa-platform-" + os
+    assert packages(tree("-p", adapter, "-e", "normal", "--prefix", "none")) == {adapter, "voxa-platform"}
 
 macos = "aarch64-apple-darwin"
 macos_default = graph("voxa", macos)

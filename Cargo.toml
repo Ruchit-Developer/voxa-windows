@@ -1,9 +1,11 @@
 [workspace]
-members = ["crates/voxa-core", "crates/voxa-platform", "crates/voxa-speech"]
+members = ["crates/voxa-core", "crates/voxa-platform", "crates/voxa-platform-macos", "crates/voxa-platform-windows", "crates/voxa-platform-linux", "crates/voxa-speech"]
 default-members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
+voxa-platform = { path = "crates/voxa-platform" }
+voxa-platform-macos = { path = "crates/voxa-platform-macos" }
 anyhow = "1"
 async-channel = "2"
 cc = "1"
@@ -55,6 +57,7 @@ voxa-core = { workspace = true }
 # native inference dependencies out of non-macOS target builds so shared
 # crates can be checked on Linux and Windows without Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
+voxa-platform-macos = { workspace = true }
 gpui = { workspace = true }
 raw-window-handle = { workspace = true }
 transcribe-cpp = { workspace = true, optional = true }

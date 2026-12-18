@@ -1,6 +1,7 @@
 #define VOXA_TEST_PREVIEW
 #include "../src/mac.m"
 #include <assert.h>
+bool voxa_post_paste(void *context, bool (*check)(void *)) { abort(); }
 void voxa_event(int code) { (void)code; }
 void voxa_audio(void *sink,const int16_t *pcm,size_t count) { (void)sink;(void)pcm;(void)count; }
 

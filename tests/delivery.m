@@ -106,15 +106,18 @@ static AXError readAttribute(AXUIElementRef element, CFStringRef name, CFTypeRef
 static FakeBoard *board;
 static int events;
 static void (^pendingRestore)(void);
-static void captureEvent(CGEventTapLocation where, CGEventRef event) {
-    assert(where==kCGHIDEventTap);
-    assert(CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode)==kVK_ANSI_V);
-    assert(CGEventGetFlags(event)&kCGEventFlagMaskCommand);
-    assert(CGEventGetType(event)==(events%2 ? kCGEventKeyUp : kCGEventKeyDown));
+// The adapter tests inspect actual unsent Quartz flags and key codes.
+static bool copyBeforePost;
+bool voxa_post_paste(void *context, bool (*check)(void *)) {
+    if (copyBeforePost) {
+        [board clearContents];
+        board.value=@"new copy";
+    }
+    if (!check(context)) return false;
     assert((board.items.count==1 || board.value.length) && board.options==NSPasteboardContentsCurrentHostOnly);
-    events++;
+    events+=2;
+    return true;
 }
-#define CGEventPost captureEvent
 static int64_t simulatedTime, restoreAt;
 #define dispatch_time(start,delay) (simulatedTime+(delay))
 #define dispatch_after(when,queue,block) (restoreAt=(when), pendingRestore = (block))
@@ -749,6 +752,12 @@ int main(void) {
         int beforeUnicode=events;
         simulatedTime=0;
         const char *unicode="héllo\n世界\n— Voilà";
+        copyBeforePost=true;
+        assert(paste_text(unicode)==Clipboard && events==beforeUnicode);
+        assert([board.value isEqual:@"new copy"] && !VoxaPaste.busy);
+        copyBeforePost=false;
+        board.items=@[savedItem];
+        board.value=nil;
         assert(paste_text(unicode)==Sent && events==beforeUnicode+2);
         assert([[board.items.firstObject stringForType:NSPasteboardTypeString]
             isEqual:[NSString stringWithUTF8String:unicode]]);

@@ -73,6 +73,9 @@ pub trait Clipboard {
     /// Reject overlapping leases with TemporarilyUnavailable so that a
     /// temporary dictation never becomes the next lease's saved clipboard.
     fn stage_local(&mut self, text: &str) -> Result<Self::Lease, Unavailable>;
+    /// Compare native ownership or change identity, never clipboard contents.
+    /// An unreadable generation cannot authorize a paste.
+    fn is_current(&mut self, lease: &Self::Lease) -> Result<bool, Unavailable>;
     /// Restore locally only while this lease still owns the clipboard.
     fn restore_if_current(&mut self, lease: Self::Lease) -> Result<Restoration, Unavailable>;
 }

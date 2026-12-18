@@ -46,6 +46,17 @@ pub enum DestinationState {
     Unavailable,
 }
 
+impl DestinationState {
+    fn ready(self) -> Result<(), Blocked> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Changed => Err(Blocked::ChangedDestination),
+            Self::Protected => Err(Blocked::ProtectedDestination),
+            Self::Unavailable => Err(Blocked::Unsupported),
+        }
+    }
+}
+
 /// Native insertion adapter. Capture the target when recording starts.
 /// [`TextInsertion::insert`] must post one native insertion or paste only and
 /// must never retry internally. Report focus changes as [`DestinationState::Changed`].
@@ -65,8 +76,88 @@ pub trait TextInsertion {
     fn modifiers_down(&mut self) -> bool;
 
     /// Post exactly one native insertion/paste to the checked target. The
-    /// caller has already staged the payload on the clipboard.
-    fn insert(&mut self, target: &Self::Target) -> Result<(), Unavailable>;
+    /// caller has already staged the payload on the clipboard. Call
+    /// still_current immediately before posting and abort on error.
+    fn insert(
+        &mut self,
+        target: &Self::Target,
+        still_current: &mut dyn FnMut() -> Result<(), Blocked>,
+    ) -> Result<(), Blocked>;
+}
+
+/// Native key transport. Prepare events before the final guard. Check the guard
+/// immediately before posting, including after any modifier round trip.
+/// Never retry a possibly delivered shortcut.
+pub trait PasteGesture {
+    fn facility(&self) -> InsertionFacility;
+    fn post(&mut self, still_current: &mut dyn FnMut() -> bool) -> Result<(), Unavailable>;
+}
+
+/// Desktop focus service. On desktops without a trusted field identity or
+/// protection signal, return Unavailable and offer explicit copy.
+pub trait Destination {
+    type Target: Clone + PartialEq;
+    fn capture(&mut self) -> Result<Self::Target, Unavailable>;
+    fn check(&mut self, target: &Self::Target) -> DestinationState;
+    fn modifiers_down(&mut self) -> bool;
+}
+
+/// Pair the desktop's destination service with the matching native transport.
+/// A Wayland session must never fall back to injection through XWayland.
+pub struct NativeInsertion<D, G> {
+    destination: D,
+    gesture: G,
+}
+
+impl<D: Destination, G: PasteGesture> NativeInsertion<D, G> {
+    pub fn new(
+        desktop: Desktop,
+        portal_available: bool,
+        destination: D,
+        gesture: G,
+    ) -> Result<Self, Unavailable> {
+        if InsertionFacility::select(desktop, portal_available) != Some(gesture.facility()) {
+            return Err(Unavailable::Unsupported);
+        }
+        Ok(Self {
+            destination,
+            gesture,
+        })
+    }
+}
+
+impl<D: Destination, G: PasteGesture> TextInsertion for NativeInsertion<D, G> {
+    type Target = D::Target;
+    fn capture(&mut self) -> Result<Self::Target, Unavailable> {
+        self.destination.capture()
+    }
+    fn check(&mut self, target: &Self::Target) -> DestinationState {
+        self.destination.check(target)
+    }
+    fn modifiers_down(&mut self) -> bool {
+        self.destination.modifiers_down()
+    }
+    fn insert(
+        &mut self,
+        target: &Self::Target,
+        still_current: &mut dyn FnMut() -> Result<(), Blocked>,
+    ) -> Result<(), Blocked> {
+        let mut failure = None;
+        let mut first = true;
+        let result = self.gesture.post(&mut || {
+            let ready = self.destination.check(target).ready().and_then(|()| {
+                // On Linux the second guard runs with our own Ctrl held.
+                if first && self.destination.modifiers_down() {
+                    return Err(Blocked::ModifiersDown);
+                }
+                still_current()
+            });
+            first = false;
+            failure = ready.err();
+            ready.is_ok()
+        });
+        result.map_err(|error| failure.unwrap_or_else(|| error.into()))
+    }
 }
 
 /// A blocked automatic delivery. Every variant maps to a user action; none
@@ -92,6 +183,16 @@ impl Blocked {
             Self::ProtectedDestination => Fallback::SelectTextManually,
             Self::ModifiersDown | Self::PlatformUnavailable => Fallback::Retry,
             Self::ClipboardBusy | Self::ClipboardUnavailable => Fallback::SelectTextManually,
+        }
+    }
+}
+
+impl From<Unavailable> for Blocked {
+    fn from(error: Unavailable) -> Self {
+        match error {
+            Unavailable::PermissionRequired(permission) => Self::Permission(permission),
+            Unavailable::Unsupported => Self::Unsupported,
+            _ => Self::PlatformUnavailable,
         }
     }
 }
@@ -124,15 +225,8 @@ where
     if let Err(reason) = permission(platform) {
         return InsertionOutcome::Blocked(reason);
     }
-    match insertion.check(target) {
-        DestinationState::Ready => {}
-        DestinationState::Changed => {
-            return InsertionOutcome::Blocked(Blocked::ChangedDestination);
-        }
-        DestinationState::Protected => {
-            return InsertionOutcome::Blocked(Blocked::ProtectedDestination);
-        }
-        DestinationState::Unavailable => return InsertionOutcome::Blocked(Blocked::Unsupported),
+    if let Err(reason) = insertion.check(target).ready() {
+        return InsertionOutcome::Blocked(reason);
     }
     if insertion.modifiers_down() {
         return InsertionOutcome::Blocked(Blocked::ModifiersDown);
@@ -153,37 +247,28 @@ where
         Err(_) => return InsertionOutcome::Blocked(Blocked::ClipboardUnavailable),
     };
     // Pasteboard access can block. Recheck everything before posting once.
-    let blocked = if let Err(reason) = capability(platform) {
-        Some(reason)
-    } else if let Err(reason) = permission(platform) {
-        Some(reason)
-    } else if insertion.modifiers_down() {
-        Some(Blocked::ModifiersDown)
-    } else {
-        match insertion.check(target) {
-            DestinationState::Ready => None,
-            DestinationState::Changed => Some(Blocked::ChangedDestination),
-            DestinationState::Protected => Some(Blocked::ProtectedDestination),
-            DestinationState::Unavailable => Some(Blocked::Unsupported),
+    let mut current = || {
+        capability(platform)?;
+        permission(platform)?;
+        match platform.is_current(&lease) {
+            Ok(true) => Ok(()),
+            _ => Err(Blocked::ClipboardUnavailable),
         }
     };
-    if let Some(reason) = blocked {
-        let _ = platform.restore_if_current(lease);
-        return InsertionOutcome::Blocked(reason);
-    }
-    match insertion.insert(target) {
+    let result = if insertion.modifiers_down() {
+        Err(Blocked::ModifiersDown)
+    } else {
+        insertion
+            .check(target)
+            .ready()
+            .and_then(|()| current())
+            .and_then(|()| insertion.insert(target, &mut current))
+    };
+    match result {
         Ok(()) => InsertionOutcome::Inserted(lease),
-        Err(Unavailable::PermissionRequired(_)) => {
+        Err(reason) => {
             let _ = platform.restore_if_current(lease);
-            InsertionOutcome::Blocked(Blocked::Permission(Permission::TextInsertion))
-        }
-        Err(Unavailable::Unsupported) => {
-            let _ = platform.restore_if_current(lease);
-            InsertionOutcome::Blocked(Blocked::Unsupported)
-        }
-        Err(_) => {
-            let _ = platform.restore_if_current(lease);
-            InsertionOutcome::Blocked(Blocked::ClipboardUnavailable)
+            InsertionOutcome::Blocked(reason)
         }
     }
 }

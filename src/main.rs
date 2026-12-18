@@ -107,6 +107,19 @@ extern "C" fn voxa_event(code: i32) {
     send(Event::Key(code))
 }
 
+// Called synchronously on the AppKit thread. mac.m keeps the borrowed
+// guard block alive through the call. Neither pointer is stored or queued.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn voxa_post_paste(
+    context: *mut std::ffi::c_void,
+    check: unsafe extern "C" fn(*mut std::ffi::c_void) -> bool,
+) -> bool {
+    voxa_platform_macos::MacOsPaste.post_checked(&mut || {
+        // SAFETY: The caller supplies the matching block and trampoline above.
+        unsafe { check(context) }
+    })
+}
+
 struct Sink {
     tx: SyncSender<Frame>,
     peak: AtomicU32,
