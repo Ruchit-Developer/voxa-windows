@@ -49,6 +49,7 @@ pub enum ComputeBackend {
 impl ComputeBackend {
     /// Resolve the native library's backend name without exposing free-form
     /// native error strings.
+    #[cfg(any(feature = "parakeet", feature = "whisper"))]
     pub(crate) fn from_native(name: &str) -> Self {
         let normalized = name.trim().to_ascii_lowercase();
         if normalized == "cpu" || normalized.contains("cpu") {
@@ -62,6 +63,7 @@ impl ComputeBackend {
     }
 
     /// Resolve a registered device's vendor kind.
+    #[cfg(any(feature = "parakeet", feature = "whisper"))]
     pub(crate) fn from_device_kind(kind: &str) -> Self {
         match kind.trim().to_ascii_lowercase().as_str() {
             "cpu" => Self::Cpu,
