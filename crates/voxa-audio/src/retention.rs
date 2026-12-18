@@ -809,17 +809,25 @@ fn duration_for_samples(samples: u64) -> Duration {
     Duration::from_secs(seconds).saturating_add(Duration::from_nanos(remainder * NANOS_PER_SAMPLE))
 }
 
+#[cfg(unix)]
+fn private_dir_builder() -> fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn private_dir_builder() -> fs::DirBuilder {
+    fs::DirBuilder::new()
+}
+
 fn create_private_dir(root: &Path) -> Result<PathBuf, RetentionError> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     for _ in 0..256 {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = root.join(format!("voxa-retention-{}-{id}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = private_dir_builder();
         match builder.create(&path) {
             Ok(()) => {
                 if let Err(error) = restrict_dir(&path) {
