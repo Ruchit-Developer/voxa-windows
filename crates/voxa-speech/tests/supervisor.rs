@@ -341,6 +341,69 @@ fn supervisor_recovers_after_worker_crash_on_next_start() {
     assert!(!supervisor.is_stopping());
 }
 
+#[test]
+fn supervisor_propagates_configured_request_deadlines_to_clients() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command()).with_request_deadlines(
+        voxa_speech_client::RequestDeadlines::uniform(Duration::from_secs(2)),
+    );
+    supervisor.start().unwrap();
+    let client = supervisor.client().unwrap();
+    assert_eq!(client.deadlines().request, Duration::from_secs(2));
+    assert_eq!(client.deadlines().transcription, Duration::from_secs(2));
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+}
+
+#[test]
+fn cancelled_session_cannot_deliver_and_next_session_is_isolated() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+    let mut supervisor = WorkerSupervisor::new(worker_command());
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    let _ = client
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+
+    let mut cancelled = client
+        .begin_audio(parakeet(), 70, RecognitionOptions::default())
+        .unwrap();
+    cancelled.wait_accepted().unwrap();
+    cancelled.send_audio(&[0; 160]).unwrap();
+    let cancelled_id = cancelled.request_id();
+    assert_eq!(client.cancel_session(70).unwrap(), 1);
+    assert_eq!(
+        cancelled.wait_terminal_timeout(LIMIT),
+        Err(voxa_speech_client::ClientError::Cancelled {
+            request_id: cancelled_id
+        })
+    );
+
+    let mut next = client
+        .begin_audio(parakeet(), 71, RecognitionOptions::default())
+        .unwrap();
+    next.wait_accepted().unwrap();
+    next.send_audio(&[0; 320]).unwrap();
+    next.end_audio().unwrap();
+    assert!(matches!(
+        next.wait_terminal_timeout(LIMIT).unwrap(),
+        Event::Final { ref text, .. } if text == "mock transcript: 320 samples"
+    ));
+
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(pid);
+}
+
 #[cfg(unix)]
 fn pid_file_command(script: &str, pid_file: &std::path::Path) -> Command {
     let mut command = Command::new("/bin/sh");

@@ -7,7 +7,10 @@
 //!
 //! The connection uses one blocking reader thread and one writer guarded by a
 //! mutex. A reader EOF, failed write or `worker_shutdown` event fails every
-//! pending request with a typed [`ClientError`] instead of hanging. Late
+//! pending request with a typed [`ClientError`] instead of hanging. Blocking
+//! waits enforce configurable [`RequestDeadlines`]; a timed-out or dropped
+//! request abandons its ID and sends cooperative cancellation. Cancellation can
+//! target one request ID or every tracked attempt in a recording session. Late
 //! responses for abandoned requests are discarded, and unknown IDs are kept in
 //! a small bounded queue for diagnostics instead of being misrouted.
 
@@ -18,7 +21,7 @@ use std::{
     fmt, io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -36,6 +39,74 @@ pub use supervisor::WorkerSupervisor;
 
 /// Maximum number of unexpected events retained for callers to inspect.
 pub const MAX_UNMATCHED_EVENTS: usize = 64;
+
+/// Default deadline for control requests, acknowledgements and preview waits.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default deadline for a model load request.
+pub const DEFAULT_MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default deadline for waiting on a transcription response.
+pub const DEFAULT_TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Configurable deadlines applied to blocking worker waits. A timed-out request
+/// is abandoned locally and cancelled on the worker so a late reply cannot be
+/// mistaken for the result of another request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestDeadlines {
+    /// Ping, unload, audio acceptance and preview waits.
+    pub request: Duration,
+    /// Waiting for a model load to complete.
+    pub model_load: Duration,
+    /// Waiting for a final or cancelled transcription response.
+    pub transcription: Duration,
+}
+
+impl Default for RequestDeadlines {
+    fn default() -> Self {
+        Self {
+            request: DEFAULT_REQUEST_TIMEOUT,
+            model_load: DEFAULT_MODEL_LOAD_TIMEOUT,
+            transcription: DEFAULT_TRANSCRIPTION_TIMEOUT,
+        }
+    }
+}
+
+impl RequestDeadlines {
+    /// Use one deadline for every kind of request.
+    pub const fn uniform(timeout: Duration) -> Self {
+        Self {
+            request: timeout,
+            model_load: timeout,
+            transcription: timeout,
+        }
+    }
+
+    pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request = timeout;
+        self
+    }
+
+    pub const fn with_model_load_timeout(mut self, timeout: Duration) -> Self {
+        self.model_load = timeout;
+        self
+    }
+
+    pub const fn with_transcription_timeout(mut self, timeout: Duration) -> Self {
+        self.transcription = timeout;
+        self
+    }
+}
+
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 60 * 60))
+}
+
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+}
 
 /// A safe, redacted transport failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,8 +288,13 @@ enum Delivery {
     Error(ClientError),
 }
 
+struct PendingRequest {
+    sender: Sender<Delivery>,
+    session: Option<u64>,
+}
+
 struct ConnectionState {
-    pending: HashMap<RequestId, Sender<Delivery>>,
+    pending: HashMap<RequestId, PendingRequest>,
     closed: Option<ClientError>,
 }
 
@@ -240,18 +316,39 @@ impl Shared {
         }
     }
 
-    fn register(&self, id: RequestId) -> Result<Receiver<Delivery>, ClientError> {
+    fn register(
+        &self,
+        id: RequestId,
+        session: Option<u64>,
+    ) -> Result<Receiver<Delivery>, ClientError> {
         let mut state = self.state.lock().unwrap();
         if let Some(error) = &state.closed {
             return Err(error.clone());
         }
         let (sender, receiver) = mpsc::channel();
-        state.pending.insert(id, sender);
+        state.pending.insert(id, PendingRequest { sender, session });
         Ok(receiver)
     }
 
-    fn abandon(&self, id: RequestId) {
-        self.state.lock().unwrap().pending.remove(&id);
+    fn abandon(&self, id: RequestId) -> bool {
+        self.state.lock().unwrap().pending.remove(&id).is_some()
+    }
+
+    fn abandon_session(&self, session_id: u64) -> Vec<(RequestId, Sender<Delivery>)> {
+        let mut state = self.state.lock().unwrap();
+        let ids: Vec<RequestId> = state
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| (pending.session == Some(session_id)).then_some(*id))
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                state
+                    .pending
+                    .remove(&id)
+                    .map(|pending| (id, pending.sender))
+            })
+            .collect()
     }
 
     fn close(&self, error: ClientError) {
@@ -263,8 +360,8 @@ impl Shared {
             state.closed = Some(error.clone());
             std::mem::take(&mut state.pending)
         };
-        for (_, sender) in pending {
-            let _ = sender.send(Delivery::Error(error.clone()));
+        for (_, pending) in pending {
+            let _ = pending.sender.send(Delivery::Error(error.clone()));
         }
     }
 
@@ -286,7 +383,7 @@ impl Shared {
             if state.closed.is_some() {
                 return false;
             }
-            let sender = state.pending.get(&id).cloned();
+            let sender = state.pending.get(&id).map(|pending| pending.sender.clone());
             if sender.is_some() && terminal {
                 state.pending.remove(&id);
             }
@@ -315,6 +412,7 @@ impl Shared {
 struct ClientHandle {
     writer: Mutex<Option<Box<dyn CommandWriter>>>,
     ids: RequestIdSource,
+    deadlines: RequestDeadlines,
     shared: Arc<Shared>,
 }
 
@@ -336,10 +434,51 @@ impl SpeechClient {
 
     /// Connect with a caller-owned ID allocator so IDs survive worker restarts.
     pub fn connect_with_ids<W, R>(
+        writer: W,
+        reader: R,
+        client_version: &str,
+        ids: RequestIdSource,
+    ) -> Result<Self, ClientError>
+    where
+        W: CommandWriter,
+        R: EventReader,
+    {
+        Self::connect_with_ids_and_deadlines(
+            writer,
+            reader,
+            client_version,
+            ids,
+            RequestDeadlines::default(),
+        )
+    }
+
+    /// Connect with custom request deadlines and a fresh request ID allocator.
+    pub fn connect_with_deadlines<W, R>(
+        writer: W,
+        reader: R,
+        client_version: &str,
+        deadlines: RequestDeadlines,
+    ) -> Result<Self, ClientError>
+    where
+        W: CommandWriter,
+        R: EventReader,
+    {
+        Self::connect_with_ids_and_deadlines(
+            writer,
+            reader,
+            client_version,
+            RequestIdSource::new(),
+            deadlines,
+        )
+    }
+
+    /// Connect with a caller-owned ID allocator and custom request deadlines.
+    pub fn connect_with_ids_and_deadlines<W, R>(
         mut writer: W,
         mut reader: R,
         client_version: &str,
         ids: RequestIdSource,
+        deadlines: RequestDeadlines,
     ) -> Result<Self, ClientError>
     where
         W: CommandWriter,
@@ -373,6 +512,7 @@ impl SpeechClient {
             inner: Arc::new(ClientHandle {
                 writer: Mutex::new(Some(Box::new(writer))),
                 ids,
+                deadlines,
                 shared,
             }),
         })
@@ -380,6 +520,11 @@ impl SpeechClient {
 
     pub fn request_id_source(&self) -> RequestIdSource {
         self.inner.ids.clone()
+    }
+
+    /// The deadlines applied to blocking worker waits on this client.
+    pub fn deadlines(&self) -> RequestDeadlines {
+        self.inner.deadlines
     }
 
     /// Close the connection and drop the writer pipe. The worker observes
@@ -419,8 +564,12 @@ impl SpeechClient {
         self.inner.ids.allocate()
     }
 
-    fn register(&self, id: RequestId) -> Result<Receiver<Delivery>, ClientError> {
-        self.inner.shared.register(id)
+    fn register(
+        &self,
+        id: RequestId,
+        session: Option<u64>,
+    ) -> Result<Receiver<Delivery>, ClientError> {
+        self.inner.shared.register(id, session)
     }
 
     fn write_command(&self, command: &Command) -> Result<(), ClientError> {
@@ -469,12 +618,13 @@ impl SpeechClient {
 
     fn send_request(
         &self,
+        timeout: Duration,
         build: impl FnOnce(RequestId) -> Command,
     ) -> Result<Request, ClientError> {
         let id = self.allocate_id()?;
         let command = build(id);
         command.validate().map_err(ClientError::Protocol)?;
-        let receiver = self.register(id)?;
+        let receiver = self.register(id, None)?;
         if let Err(error) = self.write_command(&command) {
             self.inner.shared.abandon(id);
             return Err(error);
@@ -483,6 +633,9 @@ impl SpeechClient {
             request_id: id,
             receiver,
             shared: self.inner.shared.clone(),
+            client: self.clone(),
+            deadline: deadline_after(timeout),
+            finished: AtomicBool::new(false),
         })
     }
 
@@ -492,21 +645,27 @@ impl SpeechClient {
         model: ModelSpec,
         unload_after_minutes: Option<u16>,
     ) -> Result<Request, ClientError> {
-        self.send_request(|request_id| Command::LoadModel {
-            request_id,
-            model,
-            unload_after_minutes,
+        self.send_request(self.inner.deadlines.model_load, |request_id| {
+            Command::LoadModel {
+                request_id,
+                model,
+                unload_after_minutes,
+            }
         })
     }
 
     /// Ask the worker to release its loaded model.
     pub fn unload_model(&self) -> Result<Request, ClientError> {
-        self.send_request(|request_id| Command::UnloadModel { request_id })
+        self.send_request(self.inner.deadlines.request, |request_id| {
+            Command::UnloadModel { request_id }
+        })
     }
 
     /// Send a liveness probe.
     pub fn ping(&self) -> Result<Request, ClientError> {
-        self.send_request(|request_id| Command::Ping { request_id })
+        self.send_request(self.inner.deadlines.request, |request_id| Command::Ping {
+            request_id,
+        })
     }
 
     /// Begin a batch or streaming transcription attempt. The returned
@@ -528,16 +687,18 @@ impl SpeechClient {
             options,
         };
         command.validate().map_err(ClientError::Protocol)?;
-        let receiver = self.register(id)?;
+        let receiver = self.register(id, Some(session_id))?;
         if let Err(error) = self.write_command(&command) {
             self.inner.shared.abandon(id);
             return Err(error);
         }
         Ok(AudioSession {
             request_id: id,
+            session_id,
             receiver,
             shared: self.inner.shared.clone(),
             client: self.clone(),
+            deadline: deadline_after(self.inner.deadlines.transcription),
             next_sequence: 1,
             accepted: false,
             ended: false,
@@ -563,8 +724,9 @@ impl SpeechClient {
         samples: &[i16],
     ) -> Result<Event, ClientError> {
         let mut audio = self.begin_audio(model, session_id, options)?;
-        audio.wait_accepted()?;
+        audio.wait_accepted_timeout(self.inner.deadlines.request)?;
         audio.finish_recording(samples)?;
+        audio.set_timeout(self.inner.deadlines.transcription);
         audio.wait_terminal()
     }
 
@@ -578,10 +740,11 @@ impl SpeechClient {
         samples: &[i16],
         timeout: Duration,
     ) -> Result<Event, ClientError> {
+        let deadline = deadline_after(timeout);
         let mut audio = self.begin_audio(model, session_id, options)?;
-        audio.wait_accepted()?;
+        audio.wait_accepted_before(deadline)?;
         audio.finish_recording(samples)?;
-        audio.wait_terminal_timeout(timeout)
+        audio.wait_terminal_before(deadline)
     }
 
     /// Send cooperative cancellation for an existing request ID.
@@ -589,6 +752,36 @@ impl SpeechClient {
         let command = Command::Cancel { request_id };
         command.validate().map_err(ClientError::Protocol)?;
         self.write_command(&command)
+    }
+
+    /// Cancel every outstanding attempt associated with `session_id`.
+    ///
+    /// Matching local waiters fail immediately with [`ClientError::Cancelled`].
+    /// Each request ID receives a cooperative worker cancellation. Late or
+    /// duplicate responses for the cancelled IDs are retained only in the
+    /// unmatched diagnostic queue, so a later session cannot receive them.
+    /// Returns the number of abandoned attempts. A cancel write failure is
+    /// reported after every matching local waiter has already been released.
+    pub fn cancel_session(&self, session_id: u64) -> Result<usize, ClientError> {
+        let abandoned = self.inner.shared.abandon_session(session_id);
+        let count = abandoned.len();
+        for (request_id, sender) in &abandoned {
+            let _ = sender.send(Delivery::Error(ClientError::Cancelled {
+                request_id: *request_id,
+            }));
+        }
+        let mut failure = None;
+        for (request_id, _) in abandoned {
+            if let Err(error) = self.cancel(request_id)
+                && failure.is_none()
+            {
+                failure = Some(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
     }
 }
 
@@ -624,6 +817,9 @@ pub struct Request {
     request_id: RequestId,
     receiver: Receiver<Delivery>,
     shared: Arc<Shared>,
+    client: SpeechClient,
+    deadline: Instant,
+    finished: AtomicBool,
 }
 
 impl Request {
@@ -631,32 +827,57 @@ impl Request {
         self.request_id
     }
 
-    /// Receive the next event for this request.
+    /// Receive the next event for this request before the configured deadline.
     pub fn recv(&self) -> Result<Event, ClientError> {
-        self.recv_timeout_opt(None)
+        self.recv_until(self.deadline)
     }
 
+    /// Receive the next event with an explicit timeout. A timeout abandons the
+    /// request locally and sends cooperative cancellation to the worker.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Event, ClientError> {
-        self.recv_timeout_opt(Some(timeout))
+        self.recv_until(deadline_after(timeout))
     }
 
-    fn recv_timeout_opt(&self, timeout: Option<Duration>) -> Result<Event, ClientError> {
-        let delivery = match timeout {
-            Some(timeout) => self
+    fn recv_until(&self, deadline: Instant) -> Result<Event, ClientError> {
+        if self.finished.load(Ordering::Acquire) {
+            return Err(ClientError::RequestFinished);
+        }
+        let delivery = match remaining_until(deadline) {
+            Some(wait) => self
                 .receiver
-                .recv_timeout(timeout)
+                .recv_timeout(wait)
                 .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => ClientError::Timeout,
+                    RecvTimeoutError::Timeout => {
+                        self.expire();
+                        ClientError::Timeout
+                    }
                     RecvTimeoutError::Disconnected => ClientError::Disconnected,
                 })?,
-            None => self
-                .receiver
-                .recv()
-                .map_err(|_| ClientError::Disconnected)?,
+            None => {
+                self.expire();
+                return Err(ClientError::Timeout);
+            }
         };
         match delivery {
-            Delivery::Event(event) => Ok(event),
-            Delivery::Error(error) => Err(error),
+            Delivery::Event(event) => {
+                if event.is_terminal() {
+                    self.finished.store(true, Ordering::Release);
+                }
+                Ok(event)
+            }
+            Delivery::Error(error) => {
+                self.finished.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    /// Abandon an unanswered request and ask the worker to stop work for it.
+    /// The original timeout is preserved even if the cancel write fails.
+    fn expire(&self) {
+        self.finished.store(true, Ordering::Release);
+        if self.shared.abandon(self.request_id) {
+            let _ = self.client.cancel(self.request_id);
         }
     }
 
@@ -664,22 +885,18 @@ impl Request {
     /// `model_loading` are skipped. A worker `error` event is returned as
     /// `Ok(Event::Error { .. })`; transport failures return `Err`.
     pub fn wait(self) -> Result<Event, ClientError> {
-        loop {
-            let event = self.recv()?;
-            if event.is_terminal() {
-                return Ok(event);
-            }
-        }
+        let deadline = self.deadline;
+        self.wait_until(deadline)
     }
 
+    /// Wait for a terminal response with an explicit deadline.
     pub fn wait_timeout(self, timeout: Duration) -> Result<Event, ClientError> {
-        let deadline = Instant::now() + timeout;
+        self.wait_until(deadline_after(timeout))
+    }
+
+    fn wait_until(self, deadline: Instant) -> Result<Event, ClientError> {
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or(ClientError::Timeout)?;
-            let event = self.recv_timeout(remaining)?;
+            let event = self.recv_until(deadline)?;
             if event.is_terminal() {
                 return Ok(event);
             }
@@ -689,7 +906,9 @@ impl Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.shared.abandon(self.request_id);
+        if self.shared.abandon(self.request_id) {
+            let _ = self.client.cancel(self.request_id);
+        }
     }
 }
 
@@ -697,9 +916,11 @@ impl Drop for Request {
 /// and surfaces acknowledgements, previews and the terminal event.
 pub struct AudioSession {
     request_id: RequestId,
+    session_id: u64,
     receiver: Receiver<Delivery>,
     shared: Arc<Shared>,
     client: SpeechClient,
+    deadline: Instant,
     next_sequence: u32,
     accepted: bool,
     ended: bool,
@@ -712,23 +933,54 @@ impl AudioSession {
         self.request_id
     }
 
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
     /// Wait for the worker to accept the stream before sending PCM.
     pub fn wait_accepted(&mut self) -> Result<AudioFormat, ClientError> {
+        self.wait_accepted_before(self.deadline)
+    }
+
+    /// Wait for `audio_accepted` with an explicit timeout.
+    pub fn wait_accepted_timeout(&mut self, timeout: Duration) -> Result<AudioFormat, ClientError> {
+        self.wait_accepted_before(deadline_after(timeout))
+    }
+
+    fn wait_accepted_before(&mut self, deadline: Instant) -> Result<AudioFormat, ClientError> {
         if self.accepted {
             return Err(ClientError::RequestFinished);
         }
-        match self.recv()? {
+        match self.recv_until(deadline)? {
             Event::AudioAccepted { format, .. } => {
                 self.accepted = true;
                 Ok(format)
             }
-            Event::Error { request_id, error } => Err(ClientError::Worker { request_id, error }),
-            Event::Cancelled { request_id } => Err(ClientError::Cancelled { request_id }),
+            Event::Error { request_id, error } => {
+                self.terminal = true;
+                Err(ClientError::Worker { request_id, error })
+            }
+            Event::Cancelled { request_id } => {
+                self.terminal = true;
+                Err(ClientError::Cancelled { request_id })
+            }
             other => Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
                 expected: "audio_accepted",
                 received: other.kind(),
             })),
         }
+    }
+
+    /// Cancel this session's request on the worker and abandon it locally.
+    pub fn cancel(&mut self) -> Result<(), ClientError> {
+        if self.terminal {
+            return Ok(());
+        }
+        self.terminal = true;
+        if self.shared.abandon(self.request_id) {
+            return self.client.cancel(self.request_id);
+        }
+        Ok(())
     }
 
     /// Send the next ordered PCM chunk. The sequence starts at one.
@@ -817,33 +1069,53 @@ impl AudioSession {
     /// Receive the next stream event: acknowledgement, preview, final,
     /// cancellation or typed worker error.
     pub fn recv(&mut self) -> Result<Event, ClientError> {
-        self.recv_timeout_opt(None)
+        self.recv_until(self.deadline)
     }
 
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Event, ClientError> {
-        self.recv_timeout_opt(Some(timeout))
+        self.recv_until(deadline_after(timeout))
     }
 
-    fn recv_timeout_opt(&mut self, timeout: Option<Duration>) -> Result<Event, ClientError> {
+    /// Use a fresh deadline for subsequent receives and terminal waits on this
+    /// session. This lets callers enforce a separate finalization budget after
+    /// the audio stream has been fully sent.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.deadline = deadline_after(timeout);
+    }
+
+    fn recv_until(&mut self, deadline: Instant) -> Result<Event, ClientError> {
         if self.terminal {
             return Err(ClientError::RequestFinished);
         }
-        let delivery = match timeout {
-            Some(timeout) => self
+        let delivery = match remaining_until(deadline) {
+            Some(wait) => self
                 .receiver
-                .recv_timeout(timeout)
+                .recv_timeout(wait)
                 .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => ClientError::Timeout,
+                    RecvTimeoutError::Timeout => {
+                        self.expire();
+                        ClientError::Timeout
+                    }
                     RecvTimeoutError::Disconnected => ClientError::Disconnected,
                 })?,
-            None => self
-                .receiver
-                .recv()
-                .map_err(|_| ClientError::Disconnected)?,
+            None => {
+                self.expire();
+                return Err(ClientError::Timeout);
+            }
         };
         match delivery {
             Delivery::Event(event) => self.accept_event(event),
-            Delivery::Error(error) => Err(error),
+            Delivery::Error(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn expire(&mut self) {
+        self.terminal = true;
+        if self.shared.abandon(self.request_id) {
+            let _ = self.client.cancel(self.request_id);
         }
     }
 
@@ -867,23 +1139,18 @@ impl AudioSession {
 
     /// Wait for the terminal event. Preview and acknowledgement events are
     /// skipped; `Final`, `Cancelled` and `Error` are returned.
-    pub fn wait_terminal(mut self) -> Result<Event, ClientError> {
-        loop {
-            let event = self.recv()?;
-            if event.is_terminal() {
-                return Ok(event);
-            }
-        }
+    pub fn wait_terminal(self) -> Result<Event, ClientError> {
+        let deadline = self.deadline;
+        self.wait_terminal_before(deadline)
     }
 
-    pub fn wait_terminal_timeout(mut self, timeout: Duration) -> Result<Event, ClientError> {
-        let deadline = Instant::now() + timeout;
+    pub fn wait_terminal_timeout(self, timeout: Duration) -> Result<Event, ClientError> {
+        self.wait_terminal_before(deadline_after(timeout))
+    }
+
+    fn wait_terminal_before(mut self, deadline: Instant) -> Result<Event, ClientError> {
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or(ClientError::Timeout)?;
-            let event = self.recv_timeout(remaining)?;
+            let event = self.recv_until(deadline)?;
             if event.is_terminal() {
                 return Ok(event);
             }
@@ -893,6 +1160,8 @@ impl AudioSession {
 
 impl Drop for AudioSession {
     fn drop(&mut self) {
-        self.shared.abandon(self.request_id);
+        if !self.terminal && self.shared.abandon(self.request_id) {
+            let _ = self.client.cancel(self.request_id);
+        }
     }
 }
