@@ -1,0 +1,69 @@
+name: Workspace
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rustfmt.toml'
+      - 'tests/dependencies.py'
+      - '.github/workflows/workspace.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Check dependency rules
+        if: runner.os == 'Linux'
+        run: python3 tests/dependencies.py
+      - name: Lint portable crates
+        run: >-
+          cargo clippy --locked
+          -p voxa-core -p voxa-platform -p voxa-audio
+          -p voxa-platform-macos -p voxa-platform-windows -p voxa-platform-linux
+          -p voxa-speech-protocol -p voxa-speech-transport -p voxa-speech-engine
+          -p voxa-speech-client
+          --all-targets -- -D warnings
+      - name: Lint speech worker
+        run: cargo clippy --locked -p voxa-speech --lib --bins -- -D warnings
+      - name: Build portable crates
+        run: >-
+          cargo build --locked
+          -p voxa-core -p voxa-platform -p voxa-audio
+          -p voxa-platform-macos -p voxa-platform-windows -p voxa-platform-linux
+          -p voxa-speech-protocol -p voxa-speech-transport -p voxa-speech-engine
+          -p voxa-speech-client -p voxa-speech
+      - name: Test shared crates and platform adapters
+        run: >-
+          cargo test --locked
+          -p voxa-core -p voxa-platform -p voxa-audio
+          -p voxa-platform-macos -p voxa-platform-windows -p voxa-platform-linux
+          -p voxa-speech-protocol -p voxa-speech-transport -p voxa-speech-engine
+          -p voxa-speech-client
+      - name: Test speech worker executable and supervisor
+        if: runner.os != 'Windows'
+        run: cargo test --locked -p voxa-speech
+      - name: Test GPUI prototype
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p voxa-gpui-prototype
