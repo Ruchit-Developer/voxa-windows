@@ -560,3 +560,58 @@ fn snippet_fallbacks_after_partial_fold_and_script_allows_tabs() {
     assert_eq!(out, "col1\tcol2\n");
     assert_eq!(report.script, Some(StepStatus::Applied));
 }
+
+#[test]
+fn numeric_guard_preserves_signed_unicode_values_and_ignores_sentence_punctuation() {
+    let flow = Workflow {
+        instructions: "Be concise".into(),
+        disabled: keys(&["style"]),
+        ..Workflow::default()
+    };
+    for (input, candidate, accepted) in [
+        ("−5", "5", false),
+        ("١٢", "٩٩", false),
+        ("३ items", "items", false),
+        ("cost −₹.50", "cost ₹.50", false),
+        ("pay €−1,20", "pay €1,20", false),
+        ("rate +.5%", "rate +5%", false),
+        ("rate 7%", "rate 7", false),
+        ("time 09:30", "time 09:31", false),
+        ("2 and 3", "3 and 2", false),
+        ("5", "5.", true),
+        ("١٢.", "١٢", true),
+        ("−5, then 2.", "−5 then 2!", true),
+        ("Pay $−1,234.50", "Pay $−1,234.50.", true),
+    ] {
+        let mut backend = Backend {
+            rewrite_result: Some(Ok(candidate.into())),
+            ..Backend::default()
+        };
+        let (out, report) =
+            apply_workflow(input, OutputMode::Clean, &flow, &[], false, &mut backend);
+        let expected = if accepted {
+            StepStatus::Applied
+        } else {
+            StepStatus::Skipped
+        };
+        assert_eq!(report.rewrite, Some(expected), "{input} -> {candidate}");
+        assert_eq!(out, if accepted { candidate } else { input });
+    }
+}
+
+#[test]
+fn dictionary_boundaries_keep_marks_connectors_and_joiners_with_the_word() {
+    let rules = parse_rules("cafe => shop\nक => letter", false).unwrap();
+    for word in [
+        "cafe\u{301}",
+        "cafe\u{203f}bar",
+        "cafe\u{200d}bar",
+        "e\u{301}cafe",
+        "कि",
+    ] {
+        assert_eq!(rewrite(word, &rules, &[]), word);
+    }
+    assert_eq!(rewrite("«cafe» — क!", &rules, &[]), "«shop» — letter!");
+    let full = parse_rules("cafe\u{301} => shop", false).unwrap();
+    assert_eq!(rewrite("cafe\u{301}.", &full, &[]), "shop.");
+}

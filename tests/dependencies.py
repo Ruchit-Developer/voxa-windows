@@ -307,7 +307,12 @@ def inverse_features(package, target, *flags):
     )
 
 
-for crate in ("voxa-core", "voxa-platform", "voxa-speech"):
+core = tree("-p", "voxa-core", "-e", "normal", "--prefix", "none")
+assert packages(core) == {
+    "voxa-core", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr"
+}, core
+
+for crate in ("voxa-platform", "voxa-speech"):
     output = tree("-p", crate, "-e", "normal", "--prefix", "none")
     assert packages(output) == {crate}, output
 

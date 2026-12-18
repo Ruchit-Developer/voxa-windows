@@ -4,6 +4,8 @@
 //! precedence, limits and fallback rules live here so all clients behave alike.
 
 use crate::AppError;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// Dictation output modes. Numeric values match the stored legacy values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -501,33 +503,22 @@ fn valid_rewrite(input: &str, output: &str) -> bool {
         && !output.chars().any(|c| c.is_control() && c != '\n')
         && !output.to_lowercase().starts_with("i'm sorry")
         && !output.to_lowercase().starts_with("here is the")
-        && numeric_tokens(input) == numeric_tokens(output)
+        && numeric_tokens(input).eq(numeric_tokens(output))
 }
 
 fn valid_script(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_SCRIPT_TEXT_BYTES && !text.contains('\0')
 }
 
-fn numeric_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    for c in text.chars() {
-        if c.is_ascii_digit()
-            || matches!(c, '.' | ',' | ':' | '%' | '+' | '-' | '₹' | '$' | '£' | '€')
-        {
-            current.push(c);
-        } else if !current.is_empty() {
-            if current.chars().any(|c| c.is_ascii_digit()) {
-                tokens.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-    }
-    if current.chars().any(|c| c.is_ascii_digit()) {
-        tokens.push(current);
-    }
-    tokens
+// Keep the token grammar aligned with numbers(_:) in src/Cleanup.swift.
+// Separators inside a number require a following digit, so sentence
+// punctuation can change without allowing a change in value or sign.
+fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:[+−-]?[₹$£€]?|[₹$£€][+−-])[.,]?\d+(?:[.,:]\d+)*%?")
+            .expect("valid numeric token pattern")
+    });
+    NUMBER.find_iter(text).map(|token| token.as_str())
 }
 
 /// Unicode case folding needed for the literal rule semantics. German sharp
@@ -544,5 +535,8 @@ fn fold(text: &str) -> String {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    // Match the Unicode \w boundaries used by src/preferences.h, including
+    // combining marks, connector punctuation and join controls.
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w").expect("valid word class"));
+    WORD.is_match(c.encode_utf8(&mut [0; 4]))
 }
