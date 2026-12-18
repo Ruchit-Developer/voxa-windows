@@ -7,3 +7,7 @@ edition = "2024"
 voxa-speech-protocol.workspace = true
 voxa-speech-transport.workspace = true
 voxa-speech-engine.workspace = true
+
+[dev-dependencies]
+voxa-core.workspace = true
+voxa-speech-client.workspace = true

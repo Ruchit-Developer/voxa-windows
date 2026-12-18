@@ -5,8 +5,9 @@ use std::{
 };
 use voxa_core::{AppError, lifecycle::Service};
 
-/// Temporary host for a disposable lifecycle fixture until the speech
-/// supervisor lands. No application data or protocol uses these streams.
+/// Disposable lifecycle fixture for the GPUI prototype. The speech supervisor
+/// lives in `voxa-speech-client`; this synthetic child carries no application
+/// data or protocol.
 pub struct ChildProcessService {
     command: Command,
     child: Option<Child>,

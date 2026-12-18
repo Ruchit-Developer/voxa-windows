@@ -10,5 +10,6 @@ name = "voxa_speech_client"
 path = "src/lib.rs"
 
 [dependencies]
+voxa-core = { workspace = true }
 voxa-speech-protocol.workspace = true
 voxa-speech-transport.workspace = true

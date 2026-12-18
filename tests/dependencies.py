@@ -334,7 +334,15 @@ protocol = packages(tree("-p", "voxa-speech-protocol", "-e", "normal", "--prefix
 transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--prefix", "none"))
 assert transport == protocol | {"voxa-speech-transport"}, transport
 client = packages(tree("-p", "voxa-speech-client", "-e", "normal", "--prefix", "none"))
-assert client == transport | {"voxa-speech-client"}, client
+assert client == transport | {
+    "voxa-speech-client",
+    "voxa-core",
+    "regex",
+    "regex-automata",
+    "regex-syntax",
+    "aho-corasick",
+    "memchr",
+}, client
 engine = packages(tree("-p", "voxa-speech-engine", "-e", "normal", "--prefix", "none"))
 assert engine == {"voxa-speech-engine"}, engine
 speech = packages(tree("-p", "voxa-speech", "-e", "normal", "--prefix", "none"))

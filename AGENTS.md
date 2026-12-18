@@ -65,6 +65,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Speech IPC contract and fixtures | [protocol](crates/voxa-speech-protocol/src/lib.rs), [tests](crates/voxa-speech-protocol/tests/protocol.rs) |
 | Speech pipe framing and disconnect tests | [transport](crates/voxa-speech-transport/src/lib.rs), [pipe tests](crates/voxa-speech-transport/tests/pipes.rs) |
 | Speech client and mock transport tests | [client](crates/voxa-speech-client/src/lib.rs), [tests](crates/voxa-speech-client/tests/mock_transport.rs) |
+| Speech worker supervisor | [supervisor](crates/voxa-speech-client/src/supervisor.rs), [supervisor tests](crates/voxa-speech/tests/supervisor.rs) |
 | Speech worker entry point and protocol handler | [main.rs](crates/voxa-speech/src/main.rs), [lib.rs](crates/voxa-speech/src/lib.rs), [worker tests](crates/voxa-speech/tests/worker.rs) |
 | Worker engine boundary and mock engine | [voxa-speech-engine](crates/voxa-speech-engine/src/lib.rs) |
 
