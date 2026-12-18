@@ -1,0 +1,13 @@
+[package]
+name = "voxa-speech-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Versioned, transport-independent wire protocol for the Voxa speech worker"
+
+[lib]
+name = "voxa_speech_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

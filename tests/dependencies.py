@@ -83,7 +83,8 @@ def parse_manifest(text):
         return int(value) if value.isdigit() else value
 
     data, table = {}, None
-    for raw in text.splitlines():
+    lines = iter(text.splitlines())
+    for raw in lines:
         line = strip_comment(raw).strip()
         if not line:
             continue
@@ -100,6 +101,10 @@ def parse_manifest(text):
                 table = table.setdefault(key, {})
         else:
             key, _, value = line.partition("=")
+            # The explicit workspace member list can span several lines.
+            if value.strip().startswith("["):
+                while not value.rstrip().endswith("]"):
+                    value += " " + strip_comment(next(lines)).strip()
             table[split_key(key)[-1]] = parse_value(value.strip())
     return data
 

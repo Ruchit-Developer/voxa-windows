@@ -1,0 +1,1 @@
+{"type":"begin_audio","request_id":4,"model":{"kind":"parakeet_unified_english"},"session_id":7,"format":{"sample_rate_hz":16000,"channels":1,"bits_per_sample":16,"encoding":"pcm_s16le"},"options":{"live_preview":true,"language":"en","vocabulary":["Voxa"]}}

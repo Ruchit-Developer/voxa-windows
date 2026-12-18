@@ -1,0 +1,1 @@
+{"type":"model_ready","request_id":1,"model":{"kind":"parakeet_unified_english"},"audio":{"sample_rate_hz":16000,"channels":1,"bits_per_sample":16,"encoding":"pcm_s16le"}}

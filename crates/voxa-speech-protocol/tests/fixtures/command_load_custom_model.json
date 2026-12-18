@@ -1,0 +1,1 @@
+{"type":"load_model","request_id":2,"model":{"kind":"custom_gguf","path":"/synthetic/custom.gguf"},"unload_after_minutes":5}
