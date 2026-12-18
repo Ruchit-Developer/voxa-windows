@@ -163,18 +163,18 @@ fn fixture_clip() -> PathBuf {
 fn read_pcm(path: &Path) -> Vec<i16> {
     let bytes = fs::read(path)
         .unwrap_or_else(|error| panic!("missing fixture {}: {error}", path.display()));
-    assert!(bytes.len() >= 2 && bytes.len() % 2 == 0);
-    bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect()
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    assert!(!pairs.is_empty() && remainder.is_empty());
+    pairs.iter().copied().map(i16::from_le_bytes).collect()
 }
 
 fn direct_whisper_baseline(model_path: &Path, samples: &[i16], language: &str) -> String {
     let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
     let mut session = model.session().expect("open baseline session");
-    let mut options = transcribe_cpp::RunOptions::default();
-    options.language = Some(language.to_owned());
+    let options = transcribe_cpp::RunOptions {
+        language: Some(language.to_owned()),
+        ..Default::default()
+    };
     let pcm: Vec<f32> = samples
         .iter()
         .map(|&sample| sample as f32 / 32768.0)
@@ -607,4 +607,62 @@ fn offline_reload_and_local_model_paths_work_with_verified_fixture() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("secret"), "{stderr}");
     assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin"]
+fn wrong_builtin_and_unsupported_language_are_rejected_before_audio() {
+    let dir = TempDir::new("identity");
+    link_or_copy(&fixture_model(), &dir.path().join("ggml-small.bin"));
+    link_or_copy(&fixture_model(), &dir.path().join(WHISPER_BASE_FILE));
+    let mut worker = InteractiveWorker::spawn(dir.path());
+    worker.load_missing(id(1), ModelSpec::WhisperSmall);
+    worker.load_ready(id(2), whisper_base());
+    worker.send(&Command::BeginAudio {
+        request_id: id(3),
+        model: whisper_base(),
+        session_id: 7,
+        format: AudioFormat::CANONICAL,
+        options: RecognitionOptions {
+            live_preview: false,
+            language: LanguageHint::new("zz").unwrap(),
+            vocabulary: Vec::new(),
+        },
+    });
+    worker.expect(Event::Error {
+        request_id: id(3),
+        error: TerminalError::TranscriptionFailed,
+    });
+    worker.unload(id(4));
+    worker.finish();
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and synthetic reference PCM"]
+fn cancel_during_decode_suppresses_final_and_keeps_model_ready() {
+    let samples = read_pcm(&fixture_clip());
+    let baseline = direct_whisper_baseline(&fixture_model(), &samples, "en");
+    let mut worker = InteractiveWorker::spawn(&fixture_target());
+    worker.load_ready(id(1), whisper_base());
+    let audio = samples.repeat(12);
+    let count = write_audio_transcription(&mut worker.stdin, id(2), whisper_base(), &audio, "en");
+    worker.expect(Event::AudioAccepted {
+        request_id: id(2),
+        format: AudioFormat::CANONICAL,
+    });
+    for (i, chunk) in audio.chunks(MAX_CHUNK_SAMPLES as usize).enumerate() {
+        worker.expect(Event::AudioAck {
+            request_id: id(2),
+            sequence: i as u32 + 1,
+            samples: chunk.len() as u32,
+        });
+    }
+    assert!(count > 0);
+    // Pong after EndAudio proves the command loop is responsive mid-decode.
+    worker.send(&Command::Ping { request_id: id(3) });
+    worker.expect(Event::Pong { request_id: id(3) });
+    worker.send(&Command::Cancel { request_id: id(2) });
+    worker.expect(Event::Cancelled { request_id: id(2) });
+    worker.transcribe_and_expect(id(4), whisper_base(), &samples, &baseline);
+    worker.finish();
 }

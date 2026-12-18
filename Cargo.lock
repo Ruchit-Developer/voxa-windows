@@ -6118,6 +6118,7 @@ dependencies = [
 name = "voxa-speech-engine"
 version = "0.1.0"
 dependencies = [
+ "sha2 0.10.9",
  "transcribe-cpp",
 ]
 

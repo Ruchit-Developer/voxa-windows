@@ -10,11 +10,14 @@
 
 use std::{
     fmt,
+    fs::File,
+    io,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use transcribe_cpp::{Model, RunOptions, Session};
+use sha2::{Digest, Sha256};
+use transcribe_cpp::{CancelToken, Model, RunOptions, Session};
 
 use crate::{
     CHANNELS, EngineError, EngineLifecycle, EngineModel, LanguageHint, LanguageSupport,
@@ -46,6 +49,7 @@ pub struct WhisperEngine {
 struct LoadedModel {
     model: EngineModel,
     session: Session,
+    languages: LanguageSupport,
 }
 
 struct ActiveWhisper {
@@ -97,23 +101,68 @@ impl WhisperEngine {
         }
     }
 
-    fn open(path: &Path) -> Result<Session, EngineError> {
+    // Same pinned Whisper artifacts as the legacy desktop catalog in src/engine.rs.
+    fn verify(model: EngineModel, path: &Path) -> Result<(), EngineError> {
+        let info = path.metadata().map_err(|_| EngineError::ModelUnavailable)?;
+        if !info.is_file() {
+            return Err(EngineError::ModelUnavailable);
+        }
+        let (bytes, hash) = match model {
+            EngineModel::WhisperBase => (
+                147951465,
+                "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+            ),
+            EngineModel::WhisperSmall => (
+                487601967,
+                "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+            ),
+            EngineModel::Custom => return Ok(()),
+            EngineModel::ParakeetUnifiedEnglish => return Err(EngineError::UnsupportedModel),
+        };
+        if info.len() != bytes {
+            return Err(EngineError::ModelUnavailable);
+        }
+        let mut file = File::open(path).map_err(|_| EngineError::ModelUnavailable)?;
+        let mut digest = Sha256::new();
+        io::copy(&mut file, &mut digest).map_err(|_| EngineError::ModelUnavailable)?;
+        if format!("{:x}", digest.finalize()) != hash {
+            return Err(EngineError::ModelUnavailable);
+        }
+        Ok(())
+    }
+
+    fn open(kind: EngineModel, path: &Path) -> Result<LoadedModel, EngineError> {
+        Self::verify(kind, path)?;
         let model = Model::load(path).map_err(|_| EngineError::ModelUnavailable)?;
         let capabilities = model
             .capabilities()
             .map_err(|_| EngineError::ModelUnavailable)?;
-        if capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32 {
+        if model.arch() != "whisper" || capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32 {
             return Err(EngineError::UnsupportedModel);
         }
-        model.session().map_err(|_| EngineError::ModelUnavailable)
+        let languages = LanguageSupport::List {
+            auto_detect: capabilities.supports_language_detect || capabilities.languages.len() == 1,
+            codes: capabilities.languages,
+        };
+        let session = model.session().map_err(|_| EngineError::ModelUnavailable)?;
+        Ok(LoadedModel {
+            model: kind,
+            session,
+            languages,
+        })
     }
 
-    fn capabilities() -> ModelCapabilities {
+    fn capabilities(&self, model: EngineModel) -> ModelCapabilities {
         ModelCapabilities {
             streaming: false,
             live_preview: false,
             batch: true,
-            languages: LanguageSupport::any(),
+            languages: self
+                .loaded
+                .as_ref()
+                .filter(|loaded| loaded.model == model)
+                .map(|loaded| loaded.languages.clone())
+                .unwrap_or(LanguageSupport::Any),
         }
     }
 }
@@ -132,7 +181,7 @@ impl SpeechEngine for WhisperEngine {
             description: description.to_owned(),
             sample_rate_hz: SAMPLE_RATE_HZ,
             channels: CHANNELS,
-            capabilities: Self::capabilities(),
+            capabilities: self.capabilities(model),
         })
     }
 
@@ -160,7 +209,7 @@ impl SpeechEngine for WhisperEngine {
         if self.active.is_some() {
             return Err(EngineError::NotReady);
         }
-        let metadata = self.metadata(model)?;
+        self.metadata(model)?;
         let path = match self.path_for(model, local_path) {
             Ok(path) => path,
             Err(error) => {
@@ -172,11 +221,11 @@ impl SpeechEngine for WhisperEngine {
         // Release the idle model before opening its replacement so two sets of
         // weights are never resident at once, including on failure.
         self.loaded = None;
-        match Self::open(&path) {
-            Ok(session) => {
-                self.loaded = Some(LoadedModel { model, session });
+        match Self::open(model, &path) {
+            Ok(loaded) => {
+                self.loaded = Some(loaded);
                 self.failed = false;
-                Ok(metadata)
+                self.metadata(model)
             }
             Err(error) => {
                 self.failed = true;
@@ -204,11 +253,10 @@ impl SpeechEngine for WhisperEngine {
         if loaded.model != request.model {
             return Err(EngineError::NotReady);
         }
-        let metadata = self.metadata(request.model)?;
-        if request.live_preview && !metadata.capabilities.live_preview {
+        if request.live_preview {
             return Err(EngineError::PreviewUnsupported);
         }
-        if !metadata.capabilities.languages.accepts(&request.language) {
+        if !loaded.languages.accepts(&request.language) {
             return Err(EngineError::UnsupportedLanguage);
         }
         self.active = Some(ActiveWhisper {
@@ -238,6 +286,17 @@ impl SpeechEngine for WhisperEngine {
     }
 
     fn finish_transcription(&mut self) -> Result<Transcription, EngineError> {
+        self.finish_with_token(&CancelToken::new())
+    }
+
+    fn cancel(&mut self) {
+        self.active = None;
+    }
+}
+
+impl WhisperEngine {
+    /// Install a fresh per-request token so the pipe loop can interrupt native decoding.
+    pub fn finish_with_token(&mut self, token: &CancelToken) -> Result<Transcription, EngineError> {
         let active = self.active.take().ok_or(EngineError::NotReady)?;
         let Some(loaded) = self.loaded.as_mut() else {
             return Err(EngineError::NotReady);
@@ -256,6 +315,7 @@ impl SpeechEngine for WhisperEngine {
         if let LanguageHint::Code(code) = &active.language {
             options.language = Some(code.clone());
         }
+        loaded.session.set_cancel_token(token);
         let started = Instant::now();
         let result = loaded
             .session
@@ -269,9 +329,5 @@ impl SpeechEngine for WhisperEngine {
             duration_ms,
             finalization_ms,
         })
-    }
-
-    fn cancel(&mut self) {
-        self.active = None;
     }
 }

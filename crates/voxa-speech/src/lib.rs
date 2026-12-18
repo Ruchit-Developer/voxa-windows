@@ -526,18 +526,33 @@ impl<E: SpeechEngine> Worker<E> {
         last_sequence: u32,
         output: &mut impl io::Write,
     ) -> io::Result<()> {
+        let Some(active) = self.take_for_decode(request_id, last_sequence, output)? else {
+            return Ok(());
+        };
+        let result = self.engine.finish_transcription();
+        self.complete(request_id, active, result, output)
+    }
+
+    fn take_for_decode(
+        &mut self,
+        request_id: RequestId,
+        last_sequence: u32,
+        output: &mut impl io::Write,
+    ) -> io::Result<Option<ActiveAudio>> {
         let Some((active_id, active)) = self.active.take() else {
             if self.finished.contains(&request_id) {
-                return Ok(());
+                return Ok(None);
             }
-            return self.terminal(request_id, TerminalError::UnknownRequest, output);
+            self.terminal(request_id, TerminalError::UnknownRequest, output)?;
+            return Ok(None);
         };
         if active_id != request_id {
             self.active = Some((active_id, active));
             if self.finished.contains(&request_id) {
-                return Ok(());
+                return Ok(None);
             }
-            return self.terminal(request_id, TerminalError::UnknownRequest, output);
+            self.terminal(request_id, TerminalError::UnknownRequest, output)?;
+            return Ok(None);
         }
         let expected_last = active.next_sequence - 1;
         if last_sequence != expected_last {
@@ -550,9 +565,20 @@ impl<E: SpeechEngine> Worker<E> {
                     received: last_sequence,
                 }
             };
-            return self.terminal(request_id, error, output);
+            self.terminal(request_id, error, output)?;
+            return Ok(None);
         }
-        match self.engine.finish_transcription() {
+        Ok(Some(active))
+    }
+
+    fn complete(
+        &mut self,
+        request_id: RequestId,
+        active: ActiveAudio,
+        result: Result<voxa_speech_engine::Transcription, EngineError>,
+        output: &mut impl io::Write,
+    ) -> io::Result<()> {
+        match result {
             Ok(transcription) => {
                 self.finished.insert(request_id);
                 write_event(
@@ -654,22 +680,10 @@ pub fn default_models_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Serve the protocol with the real Whisper engine reading local model files
-/// from `models_dir` (or [`default_models_dir`]). Explicit local model paths
-/// from `CustomGguf` requests use the request path instead. No network access
-/// is performed; missing or invalid model files fail with typed errors.
 #[cfg(feature = "whisper")]
-pub fn serve_whisper(
-    input: &mut impl io::Read,
-    output: &mut impl io::Write,
-    models_dir: Option<&std::path::Path>,
-) -> Result<(), WorkerError> {
-    let dir = models_dir
-        .map(std::path::Path::to_path_buf)
-        .or_else(default_models_dir)
-        .unwrap_or_default();
-    Worker::new(voxa_speech_engine::WhisperEngine::new(dir)).serve(input, output)
-}
+mod whisper;
+#[cfg(feature = "whisper")]
+pub use whisper::serve_whisper;
 
 /// Build the `worker_shutdown` event used when a supervisor asks the worker to
 /// stop after draining. Kept here so tests and future shutdown paths agree.

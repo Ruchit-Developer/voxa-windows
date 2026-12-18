@@ -10,11 +10,12 @@ name = "voxa_speech_engine"
 path = "src/lib.rs"
 
 [dependencies]
+sha2 = { workspace = true, optional = true }
 transcribe-cpp = { workspace = true, optional = true }
 
 [features]
 default = []
 # Real Whisper inference through transcribe.cpp (CPU path).
-whisper = ["dep:transcribe-cpp"]
+whisper = ["dep:transcribe-cpp", "dep:sha2"]
 # Whisper inference with the Metal backend enabled where supported.
 whisper-metal = ["whisper", "transcribe-cpp/metal"]

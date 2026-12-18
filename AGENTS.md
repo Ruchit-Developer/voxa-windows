@@ -70,7 +70,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Speech worker supervisor | [supervisor](crates/voxa-speech-client/src/supervisor.rs), [supervisor tests](crates/voxa-speech/tests/supervisor.rs) |
 | Speech worker entry point and protocol handler | [main.rs](crates/voxa-speech/src/main.rs), [lib.rs](crates/voxa-speech/src/lib.rs), [worker tests](crates/voxa-speech/tests/worker.rs) |
 | Worker engine interface, capabilities and mock engine | [voxa-speech-engine](crates/voxa-speech-engine/src/lib.rs), [contract tests](crates/voxa-speech-engine/tests/contract.rs) |
-| Local Whisper worker inference and model fixtures | [whisper.rs](crates/voxa-speech-engine/src/whisper.rs), [engine tests](crates/voxa-speech-engine/tests/whisper.rs), [worker tests](crates/voxa-speech/tests/whisper.rs) |
+| Local Whisper worker inference and model fixtures | [pipe loop](crates/voxa-speech/src/whisper.rs), [whisper.rs](crates/voxa-speech-engine/src/whisper.rs), [engine tests](crates/voxa-speech-engine/tests/whisper.rs), [worker tests](crates/voxa-speech/tests/whisper.rs) |
 
 When changing a native callback, trace both ends of the Rust FFI boundary. Check ownership, pointer lifetime, thread affinity and what happens if a callback arrives during teardown. Explain safety assumptions next to unsafe code.
 

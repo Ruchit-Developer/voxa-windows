@@ -156,10 +156,10 @@ Here `A → B` means A may import B. The table lists allowed direct dependencies
 | `voxa-speech-client` | `voxa-core`, `voxa-speech-protocol`, `voxa-speech-transport` |
 | `voxa-speech-transport` | `voxa-speech-protocol` |
 | `voxa-speech` (worker binary) | `voxa-speech-protocol`, `voxa-speech-transport`, `voxa-speech-engine` |
-| `voxa-speech-engine` | Optional `transcribe-cpp` behind `whisper` and `whisper-metal`. Keep inference backends on the worker side. |
+| `voxa-speech-engine` | Optional `transcribe-cpp` and `sha2` behind `whisper` and `whisper-metal`. Keep inference backends on the worker side. |
 | `voxa-platform`, `voxa-speech-protocol` | None. Keep platform contracts and wire types independent. |
 
-The engine's default dependency graph stays empty so model-free worker builds and platforms without the native inference toolchain can still compile. Enabling `whisper` adds `transcribe-cpp` and local batch Whisper inference; `whisper-metal` additionally enables its Metal backend where supported. Enabling the feature does not add microphone capture, GPUI, desktop platform services or network access to the worker.
+The engine's default dependency graph stays empty so model-free worker builds and platforms without the native inference toolchain can still compile. Enabling `whisper` adds `sha2` for built-in weight verification and `transcribe-cpp` for local batch Whisper inference; `whisper-metal` additionally enables its Metal backend where supported. Enabling the feature does not add microphone capture, GPUI, desktop platform services or network access to the worker.
 
 The core defines the audio and transcription interfaces and the audio chunk type. The desktop binary connects the audio producer to the speech client through a bounded channel. The client translates between core types and wire messages. The worker translates between wire messages and engine types. This keeps GPUI, native SDKs and inference libraries out of the shared contracts.
 
@@ -193,6 +193,6 @@ Cross-compiling the desktop between macOS architectures uses the local macOS SDK
 
 - [ ] For each new workspace dependency, identify the importing crate and check the row above. Include optional features and target-specific dependencies. Document the reason for any new boundary.
 - [ ] Reject `voxa-core → voxa-ui`. To display a worker failure, publish a typed error in a core snapshot and let GPUI choose the message. The core should still build without a window system.
-- [ ] Check transitive dependencies too. After the split, run `cargo tree -p voxa -e normal` and `cargo tree -p voxa-speech -e normal` for each affected target. Keep inference libraries out of the desktop tree and GPUI and microphone capture out of the worker tree. The speech client depends only on `voxa-core`, the protocol, transport and their Serde and regex stacks; it does not depend on GPUI or native platform libraries. The worker tree contains only `voxa-speech`, `voxa-speech-engine`, `voxa-speech-transport`, `voxa-speech-protocol` and the protocol crate's Serde dependencies by default; the `whisper` feature adds only `transcribe-cpp` beneath the engine.
+- [ ] Check transitive dependencies too. After the split, run `cargo tree -p voxa -e normal` and `cargo tree -p voxa-speech -e normal` for each affected target. Keep inference libraries out of the desktop tree and GPUI and microphone capture out of the worker tree. The speech client depends only on `voxa-core`, the protocol, transport and their Serde and regex stacks; it does not depend on GPUI or native platform libraries. The worker tree contains only `voxa-speech`, `voxa-speech-engine`, `voxa-speech-transport`, `voxa-speech-protocol` and the protocol crate's Serde dependencies by default; the `whisper` feature adds `transcribe-cpp` and `sha2` beneath the engine.
 - [ ] Trace cancellation and worker failure back to the session owner. Verify that neither a late reply nor a retry can cause a second paste.
 - [ ] In the PR, record the checks run, results, and any platforms, devices or models left untested. Distinguish the current single-package baseline from checks that need the new workspace.

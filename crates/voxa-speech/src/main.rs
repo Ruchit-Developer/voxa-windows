@@ -93,7 +93,6 @@ fn serve_stdio() -> Result<(), WorkerError> {
 fn serve_whisper_stdio(models_dir: Option<PathBuf>) -> Result<(), WorkerError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut input = stdin.lock();
     let mut output = stdout.lock();
-    voxa_speech::serve_whisper(&mut input, &mut output, models_dir.as_deref())
+    voxa_speech::serve_whisper(stdin, &mut output, models_dir.as_deref())
 }

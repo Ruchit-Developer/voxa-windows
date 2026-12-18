@@ -1,7 +1,7 @@
 //! Worker-side speech engine and model interface.
 //!
-//! This crate deliberately has no dependencies and knows nothing about the
-//! wire protocol, pipes, models on disk or the desktop application. The worker
+//! The default build has no dependencies. Engines know nothing about the
+//! wire protocol, pipes or the desktop application. The worker
 //! binary translates protocol commands into these engine calls and translates
 //! engine results back into protocol events. Real inference backends replace
 //! [`MockEngine`] behind the same contract.
@@ -24,6 +24,8 @@
 #[cfg(feature = "whisper")]
 mod whisper;
 
+#[cfg(feature = "whisper")]
+pub use transcribe_cpp::CancelToken;
 #[cfg(feature = "whisper")]
 pub use whisper::{WHISPER_BASE_FILE, WHISPER_SMALL_FILE, WhisperEngine};
 
