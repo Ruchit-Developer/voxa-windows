@@ -12,8 +12,8 @@
 
 use std::{collections::HashSet, fmt, io};
 use voxa_speech_engine::{
-    EngineError, EngineLifecycle, EngineModel, LanguageHint as EngineLanguageHint, MockEngine,
-    SpeechEngine, TranscriptionRequest,
+    ComputeBackend, EngineError, EngineLifecycle, EngineModel, LanguageHint as EngineLanguageHint,
+    MockEngine, SpeechEngine, TranscriptionRequest,
 };
 use voxa_speech_protocol::{
     AudioFormat, Command, Event, Handshake, LanguageHint, ModelSpec, ProtocolError, RequestId,
@@ -123,6 +123,13 @@ impl<E: SpeechEngine> Worker<E> {
     /// callers can inspect the settled state directly as well.
     pub const fn model_state(&self) -> &ModelState {
         &self.model
+    }
+
+    /// Active native compute backend for the resident model, if the engine
+    /// exposes one. `None` while unloaded, after a failed load, or for the
+    /// deterministic mock engine.
+    pub fn active_backend(&self) -> Option<ComputeBackend> {
+        self.engine.active_backend()
     }
 
     /// Convenience entry point for one complete recording on an already
@@ -659,11 +666,11 @@ fn engine_error(error: EngineError, model: &ModelSpec) -> TerminalError {
 
 /// Standalone worker CLI usage shown for unsupported invocations.
 pub const USAGE: &str = if cfg!(all(feature = "parakeet", feature = "whisper")) {
-    "usage: voxa-speech [--version] [--engine whisper|parakeet [--model-dir PATH]]"
+    "usage: voxa-speech [--version] [--engine whisper|parakeet [--model-dir PATH] [--backend auto|cpu]]"
 } else if cfg!(feature = "parakeet") {
-    "usage: voxa-speech [--version] [--engine parakeet [--model-dir PATH]]"
+    "usage: voxa-speech [--version] [--engine parakeet [--model-dir PATH] [--backend auto|cpu]]"
 } else if cfg!(feature = "whisper") {
-    "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH]]"
+    "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH] [--backend auto|cpu]]"
 } else {
     "usage: voxa-speech [--version]"
 };
@@ -691,18 +698,29 @@ pub fn serve_parakeet(
     output: &mut impl io::Write,
     models_dir: Option<&std::path::Path>,
 ) -> Result<(), WorkerError> {
+    serve_parakeet_with_preference(input, output, models_dir, Default::default())
+}
+
+/// Serve local Parakeet streaming inference with an explicit backend policy.
+#[cfg(feature = "parakeet")]
+pub fn serve_parakeet_with_preference(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+    preference: voxa_speech_engine::BackendPreference,
+) -> Result<(), WorkerError> {
     use voxa_speech_engine::ParakeetEngine;
     let dir = models_dir
         .map(std::path::Path::to_path_buf)
         .or_else(default_models_dir)
         .unwrap_or_default();
-    Worker::new(ParakeetEngine::new(dir)).serve(input, output)
+    Worker::new(ParakeetEngine::new(dir).with_backend_preference(preference)).serve(input, output)
 }
 
 #[cfg(feature = "whisper")]
 mod whisper;
 #[cfg(feature = "whisper")]
-pub use whisper::serve_whisper;
+pub use whisper::{serve_whisper, serve_whisper_with_preference};
 
 /// Build the `worker_shutdown` event used when a supervisor asks the worker to
 /// stop after draining. Kept here so tests and future shutdown paths agree.

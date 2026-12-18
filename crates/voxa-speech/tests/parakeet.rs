@@ -20,7 +20,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use voxa_speech::{USAGE, Worker, WorkerError};
-use voxa_speech_engine::{PARAKEET_FILE, ParakeetEngine};
+use voxa_speech_engine::{
+    BackendPreference, ComputeBackend, EngineModel, PARAKEET_FILE, ParakeetEngine, SpeechEngine,
+    TranscriptionRequest,
+};
 use voxa_speech_protocol::{
     AudioFormat, ClientHello, Command, Event, LanguageHint, ModelPath, ModelSpec,
     RecognitionOptions, RequestId, TerminalError,
@@ -172,8 +175,7 @@ fn read_pcm(path: &Path) -> Vec<i16> {
     pairs.iter().copied().map(i16::from_le_bytes).collect()
 }
 
-fn direct_parakeet_baseline(model_path: &Path, samples: &[i16]) -> String {
-    let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
+fn direct_parakeet_with_model(model: &transcribe_cpp::Model, samples: &[i16]) -> String {
     let mut session = model.session().expect("open baseline session");
     let mut stream = session
         .stream(
@@ -193,6 +195,27 @@ fn direct_parakeet_baseline(model_path: &Path, samples: &[i16]) -> String {
         .expect("baseline stream tail flush");
     stream.finalize().expect("baseline stream finalize");
     stream.text().full.trim().to_owned()
+}
+
+fn direct_parakeet_baseline(model_path: &Path, samples: &[i16]) -> String {
+    let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
+    direct_parakeet_with_model(&model, samples)
+}
+
+fn direct_parakeet_baseline_with_backend(
+    model_path: &Path,
+    samples: &[i16],
+    backend: transcribe_cpp::Backend,
+) -> String {
+    let model = transcribe_cpp::Model::load_with(
+        model_path,
+        &transcribe_cpp::ModelOptions {
+            backend,
+            ..Default::default()
+        },
+    )
+    .expect("load baseline model");
+    direct_parakeet_with_model(&model, samples)
 }
 
 fn link_or_copy(from: &Path, to: &Path) {
@@ -486,7 +509,7 @@ fn executable_selects_real_parakeet_engine_from_cli() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("cli-missing"), "{stderr}");
-    assert!(USAGE.contains("--engine parakeet"));
+    assert!(USAGE.contains("parakeet") && USAGE.contains("--backend"));
 
     let unsupported = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
         .args(["--engine", "other"])
@@ -686,6 +709,119 @@ fn unload_and_recovery_from_incomplete_installation_with_verified_fixture() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("secret"), "{stderr}");
     assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+}
+
+const CPU_FALLBACK_CHILD: &str = "VOXA_PARAKET_GPU_UNAVAILABLE_CHILD";
+
+fn run_parakeet_cpu_fallback_fixture() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    if cfg!(feature = "parakeet-metal") {
+        assert!(
+            !transcribe_cpp::backend_available(transcribe_cpp::Backend::Metal),
+            "TRANSCRIBE_BACKENDS=cpu must hide Metal in the child"
+        );
+    }
+    let baseline =
+        direct_parakeet_baseline_with_backend(&model_path, &samples, transcribe_cpp::Backend::Cpu);
+    let dir = TempDir::new("gpu-unavailable");
+    link_or_copy(&model_path, &dir.path().join(PARAKEET_FILE));
+    let mut engine =
+        ParakeetEngine::new(dir.path()).with_backend_preference(BackendPreference::Auto);
+    engine
+        .load_model(EngineModel::ParakeetUnifiedEnglish)
+        .expect("load Parakeet with Metal unavailable");
+    assert_eq!(engine.active_backend(), Some(ComputeBackend::Cpu));
+    let result = engine
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::ParakeetUnifiedEnglish, false),
+            &samples,
+        )
+        .expect("CPU fallback transcription");
+    assert_eq!(result.text, baseline);
+    eprintln!(
+        "parakeet CPU fallback active_backend={} finalization_ms={}",
+        engine.active_backend().unwrap().as_str(),
+        result.finalization_ms
+    );
+}
+
+#[test]
+#[ignore = "requires verified Parakeet GGUF and target/dictation.pcm"]
+fn verified_fixture_supports_cpu_preference_and_unavailable_gpu_fallback() {
+    if std::env::var_os(CPU_FALLBACK_CHILD).is_some() {
+        run_parakeet_cpu_fallback_fixture();
+        return;
+    }
+    // Native default selection exposes the real active backend and selects
+    // Metal when it is compiled in and available on this host.
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let mut native = ParakeetEngine::new(fixture_target());
+    native
+        .load_model(EngineModel::ParakeetUnifiedEnglish)
+        .expect("load fixture through default backend");
+    let expected = if cfg!(feature = "parakeet-metal")
+        && transcribe_cpp::backend_available(transcribe_cpp::Backend::Metal)
+    {
+        ComputeBackend::Metal
+    } else {
+        ComputeBackend::Cpu
+    };
+    assert_eq!(native.active_backend(), Some(expected));
+    let default_baseline = direct_parakeet_baseline_with_backend(
+        &model_path,
+        &samples,
+        if expected == ComputeBackend::Metal {
+            transcribe_cpp::Backend::Metal
+        } else {
+            transcribe_cpp::Backend::Cpu
+        },
+    );
+    let result = native
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::ParakeetUnifiedEnglish, false),
+            &samples,
+        )
+        .expect("default backend transcription");
+    assert_eq!(result.text, default_baseline);
+    eprintln!(
+        "parakeet default active_backend={} finalization_ms={}",
+        expected.as_str(),
+        result.finalization_ms
+    );
+
+    // Explicit CPU preference never initializes an accelerator.
+    let cpu_baseline =
+        direct_parakeet_baseline_with_backend(&model_path, &samples, transcribe_cpp::Backend::Cpu);
+    let dir = TempDir::new("cpu-preference");
+    link_or_copy(&model_path, &dir.path().join(PARAKEET_FILE));
+    let mut cpu = ParakeetEngine::new(dir.path()).with_backend_preference(BackendPreference::Cpu);
+    cpu.load_model(EngineModel::ParakeetUnifiedEnglish)
+        .expect("load Parakeet on CPU");
+    assert_eq!(cpu.active_backend(), Some(ComputeBackend::Cpu));
+    let result = cpu
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::ParakeetUnifiedEnglish, false),
+            &samples,
+        )
+        .expect("CPU transcription");
+    assert_eq!(result.text, cpu_baseline);
+
+    // In a child process, hide every Metal device before native registration to
+    // simulate hardware without a usable GPU and verify the CPU fallback path.
+    let status = Process::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "verified_fixture_supports_cpu_preference_and_unavailable_gpu_fallback",
+            "--nocapture",
+        ])
+        .env("TRANSCRIBE_BACKENDS", "cpu")
+        .env(CPU_FALLBACK_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "CPU fallback child failed: {status:?}");
 }
 
 #[test]

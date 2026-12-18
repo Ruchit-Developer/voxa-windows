@@ -28,9 +28,9 @@ use sha2::{Digest, Sha256};
 use transcribe_cpp::{CancelToken, Model, RunOptions, StreamOptions};
 
 use crate::{
-    CHANNELS, EngineError, EngineLifecycle, EngineModel, LanguageHint, LanguageSupport,
-    ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ, SpeechEngine, Transcription,
-    TranscriptionRequest,
+    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineLifecycle, EngineModel,
+    LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ,
+    SpeechEngine, Transcription, TranscriptionRequest, native,
 };
 
 /// File name of the Parakeet Unified English weights inside the models directory.
@@ -253,6 +253,8 @@ pub struct ParakeetEngine {
     loaded: Option<LoadedParakeet>,
     active: Option<ActiveParakeet>,
     failed: bool,
+    backend_preference: BackendPreference,
+    active_backend: Option<ComputeBackend>,
 }
 
 struct LoadedParakeet {
@@ -272,6 +274,7 @@ impl fmt::Debug for ParakeetEngine {
         // Omit the models directory path from diagnostics.
         f.debug_struct("ParakeetEngine")
             .field("lifecycle", &self.lifecycle())
+            .field("active_backend", &self.active_backend)
             .finish_non_exhaustive()
     }
 }
@@ -284,7 +287,15 @@ impl ParakeetEngine {
             loaded: None,
             active: None,
             failed: false,
+            backend_preference: BackendPreference::Auto,
+            active_backend: None,
         }
+    }
+
+    /// Select whether Metal is preferred with CPU fallback or CPU is required.
+    pub fn with_backend_preference(mut self, preference: BackendPreference) -> Self {
+        self.backend_preference = preference;
+        self
     }
 
     /// Configured directory for built-in model files.
@@ -337,32 +348,39 @@ impl ParakeetEngine {
         Ok(())
     }
 
-    fn open(kind: EngineModel, path: &Path) -> Result<LoadedParakeet, EngineError> {
+    fn open(
+        kind: EngineModel,
+        path: &Path,
+        preference: BackendPreference,
+    ) -> Result<(LoadedParakeet, ComputeBackend), EngineError> {
         Self::verify(kind, path)?;
-        let model = Model::load(path).map_err(|_| EngineError::ModelUnavailable)?;
-        let capabilities = model
-            .capabilities()
-            .map_err(|_| EngineError::ModelUnavailable)?;
-        if model.arch() != "parakeet"
-            || capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32
-            || !capabilities.supports_streaming
-        {
-            return Err(EngineError::UnsupportedModel);
-        }
-        let languages = if capabilities.languages.is_empty() || capabilities.languages == ["en"] {
-            LanguageSupport::english_only()
-        } else {
-            LanguageSupport::List {
-                auto_detect: capabilities.supports_language_detect
-                    || capabilities.languages.len() == 1,
-                codes: capabilities.languages,
+        let metal_build = cfg!(feature = "parakeet-metal");
+        native::load_with_fallback(path, preference, metal_build, |model, _backend| {
+            let capabilities = model
+                .capabilities()
+                .map_err(|_| EngineError::ModelUnavailable)?;
+            if model.arch() != "parakeet"
+                || capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32
+                || !capabilities.supports_streaming
+            {
+                return Err(EngineError::UnsupportedModel);
             }
-        };
-        let worker = DecodeWorker::spawn(model)?;
-        Ok(LoadedParakeet {
-            model: kind,
-            languages,
-            worker,
+            let languages = if capabilities.languages.is_empty() || capabilities.languages == ["en"]
+            {
+                LanguageSupport::english_only()
+            } else {
+                LanguageSupport::List {
+                    auto_detect: capabilities.supports_language_detect
+                        || capabilities.languages.len() == 1,
+                    codes: capabilities.languages,
+                }
+            };
+            let worker = DecodeWorker::spawn(model.clone())?;
+            Ok(LoadedParakeet {
+                model: kind,
+                languages,
+                worker,
+            })
         })
     }
 
@@ -416,6 +434,10 @@ impl SpeechEngine for ParakeetEngine {
         }
     }
 
+    fn active_backend(&self) -> Option<ComputeBackend> {
+        self.active_backend
+    }
+
     fn load_model(&mut self, model: EngineModel) -> Result<ModelMetadata, EngineError> {
         self.load_model_with_path(model, None)
     }
@@ -433,6 +455,7 @@ impl SpeechEngine for ParakeetEngine {
             Ok(path) => path,
             Err(error) => {
                 self.loaded = None;
+                self.active_backend = None;
                 self.failed = true;
                 return Err(error);
             }
@@ -440,13 +463,16 @@ impl SpeechEngine for ParakeetEngine {
         // Release the idle model before opening its replacement so two sets of
         // weights are never resident at once, including on failure.
         self.loaded = None;
-        match Self::open(model, &path) {
-            Ok(loaded) => {
+        self.active_backend = None;
+        match Self::open(model, &path, self.backend_preference) {
+            Ok((loaded, backend)) => {
                 self.loaded = Some(loaded);
+                self.active_backend = Some(backend);
                 self.failed = false;
                 self.metadata(model)
             }
             Err(error) => {
+                self.active_backend = None;
                 self.failed = true;
                 Err(error)
             }
@@ -458,6 +484,7 @@ impl SpeechEngine for ParakeetEngine {
             return Err(EngineError::NotReady);
         }
         self.loaded = None;
+        self.active_backend = None;
         self.failed = false;
         Ok(())
     }
