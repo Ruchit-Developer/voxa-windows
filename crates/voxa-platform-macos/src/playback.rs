@@ -223,6 +223,26 @@ impl MacOsOutput {
     }
 }
 
+/// Passively probes whether the current default macOS output device exposes a
+/// settable mute or virtual main volume control.
+pub(crate) fn probe_volume_capability() -> Result<(), Unavailable> {
+    let property = address(PROPERTY_DEFAULT_OUTPUT_DEVICE, SCOPE_GLOBAL);
+    let device: AudioObjectId = read_property(AUDIO_OBJECT_SYSTEM_OBJECT, property)
+        .ok_or(Unavailable::TemporarilyUnavailable)?;
+    if device == 0 {
+        return Err(Unavailable::TemporarilyUnavailable);
+    }
+    let mute = address(PROPERTY_MUTE, SCOPE_OUTPUT);
+    let volume = address(PROPERTY_VIRTUAL_MAIN_VOLUME, SCOPE_OUTPUT);
+    let can_mute = has_property(device, mute) && is_settable(device, mute);
+    let can_volume = has_property(device, volume) && is_settable(device, volume);
+    if can_mute || can_volume {
+        Ok(())
+    } else {
+        Err(Unavailable::Unsupported)
+    }
+}
+
 /// CoreAudio implementation of [`PlaybackVolumeControl`].
 #[derive(Debug, Default)]
 pub struct MacOsPlayback;
