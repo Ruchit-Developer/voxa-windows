@@ -513,7 +513,7 @@ fn valid_script(text: &str) -> bool {
 // Keep the token grammar aligned with numbers(_:) in src/Cleanup.swift.
 // Separators inside a number require a following digit, so sentence
 // punctuation can change without allowing a change in value or sign.
-fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:[+−-]?[₹$£€]?|[₹$£€][+−-])[.,]?\d+(?:[.,:]\d+)*%?")
             .expect("valid numeric token pattern")

@@ -1,13 +1,16 @@
 //! Shared, platform-independent contracts for Voxa.
 
+pub mod cleanup;
 mod command;
 pub mod delivery;
 pub mod dispatch;
 pub mod ducking;
 mod event;
 pub mod import;
+pub mod integrations;
 pub mod lifecycle;
 pub mod media;
+pub mod meeting;
 pub mod overlay;
 pub mod preview;
 pub mod protection;
@@ -17,6 +20,12 @@ mod state;
 pub mod transcript;
 pub mod trigger;
 
+pub use cleanup::{
+    CleanupAvailability, CleanupBackend, CleanupConfig, CleanupDiagnostic, CleanupError,
+    CleanupMode, CleanupOutcome, CleanupRequest, CleanupStatus, CleanupTask, MissingModelBackend,
+    ModelBackendAdapter, ModelCleanupBackend, ModelDescriptor, RejectionReason, RuleBasedCleanup,
+    TranscriptCleaner,
+};
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
 pub use ducking::{
@@ -32,6 +41,19 @@ pub use import::{
 };
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
 pub use media::{MediaPauseOutcome, MediaPauseTransition, MediaPauser, MediaResumeOutcome};
+pub use meeting::{
+    DEFAULT_MAX_BUFFERED_SAMPLES, DEFAULT_MAX_CHUNK_SAMPLES, DEFAULT_MIN_TURN_SAMPLES,
+    DEFAULT_QUIET_SEARCH_START_SAMPLES, DEFAULT_QUIET_WINDOW_SAMPLES, DEFAULT_REMOTE_RING_CAPACITY,
+    DEFAULT_SILENCE_THRESHOLD, InterruptionReason, MEETING_AUDIO_WRITE_SAMPLES,
+    MEETING_SAMPLE_RATE_HZ, MeetingAudioMixer, MeetingAudioPacket, MeetingAudioSource,
+    MeetingBackendError, MeetingBackendRequest, MeetingChunkConfig, MeetingError, MeetingEvent,
+    MeetingExportFormat, MeetingId, MeetingMetadata, MeetingPermissionKind, MeetingPermissionPlan,
+    MeetingPermissionStatus, MeetingPermissions, MeetingRequest, MeetingRetentionPolicy,
+    MeetingSource, MeetingStatus, MeetingStore, MeetingTranscriptionBackend, MeetingTurn,
+    MeetingWorkflow, RetainedMeetingAudioReader, SavedMeeting, SpeakerSpan, SystemAudioDegraded,
+    SystemAudioFallbackPolicy, SystemAudioUnavailableReason, TurnCut, check_meeting_permissions,
+    find_turn_cut, meeting_permission_remediation, summarize as summarize_meeting,
+};
 pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
 pub use protection::{BlockedDelivery, DeliveryAccess, PreviewAccess, ProtectionPolicy};
 pub use recovery::{
