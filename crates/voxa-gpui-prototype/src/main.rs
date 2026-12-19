@@ -26,6 +26,8 @@ mod preferences;
 #[cfg(target_os = "macos")]
 mod preview;
 #[cfg(target_os = "macos")]
+mod recording;
+#[cfg(target_os = "macos")]
 mod theme;
 #[cfg(target_os = "macos")]
 mod windows;
