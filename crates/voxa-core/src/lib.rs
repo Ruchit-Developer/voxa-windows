@@ -6,6 +6,7 @@ pub mod dispatch;
 pub mod ducking;
 mod event;
 pub mod import;
+pub mod integrations;
 pub mod lifecycle;
 pub mod media;
 pub mod meeting;
