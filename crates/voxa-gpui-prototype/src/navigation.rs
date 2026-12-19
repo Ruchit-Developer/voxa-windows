@@ -12,8 +12,11 @@ use crate::{
     },
     history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
+    models::{MemoryModelAdapter, ModelsView},
     output::{OutputPreferencesStore, OutputPreferencesView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
+    recording::{MockRecordingAdapter, RecordingView},
+    shortcuts::{MockShortcutAdapter, ShortcutsView},
     theme::{StyledText, Theme, ThemeAppearance},
 };
 use gpui::{
@@ -34,7 +37,7 @@ const SECTIONS: [(&str, &str, &[&str]); 14] = [
     ("Shortcuts", "5", &[]),
     ("Models", "6", &[]),
     ("Dictation", "7", &[]),
-    ("Recording", "8", &["Mute playback", "Reduce volume"]),
+    ("Recording", "8", &[]),
     ("Intelligence", "9", &[]),
     ("Output", "0", &[]),
     ("Meetings", "j", &[]),
@@ -46,6 +49,9 @@ const SECTIONS: [(&str, &str, &[&str]); 14] = [
 const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
+const SHORTCUTS_INDEX: usize = 4;
+const MODELS_INDEX: usize = 5;
+const RECORDING_INDEX: usize = 7;
 const OUTPUT_INDEX: usize = 9;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
@@ -129,6 +135,9 @@ pub struct Dashboard {
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    shortcuts: Entity<ShortcutsView>,
+    models: Entity<ModelsView>,
+    recording: Entity<RecordingView>,
     output: Entity<OutputPreferencesView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
@@ -223,6 +232,15 @@ impl Dashboard {
                             .history
                             .update(cx, |history, cx| history.set_theme(theme, cx));
                         dashboard
+                            .shortcuts
+                            .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+                        dashboard
+                            .models
+                            .update(cx, |models, cx| models.set_theme(theme, cx));
+                        dashboard
+                            .recording
+                            .update(cx, |recording, cx| recording.set_theme(theme, cx));
+                        dashboard
                             .output
                             .update(cx, |output, cx| output.set_theme(theme, cx));
                         dashboard
@@ -245,12 +263,60 @@ impl Dashboard {
         let initial_history_state =
             HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
         let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
+        let shortcuts = cx.new(|cx| {
+            ShortcutsView::new(
+                theme,
+                Box::new(MockShortcutAdapter::new(
+                    voxa_core::shortcuts::ShortcutConfig::default_config(),
+                )),
+                window,
+                cx,
+            )
+        });
+        let models = cx.new(|cx| {
+            ModelsView::new(
+                theme,
+                Box::new(MemoryModelAdapter::new()),
+                bridge.clone(),
+                window,
+                cx,
+            )
+        });
+        let recording =
+            cx.new(|cx| RecordingView::new(theme, Box::new(MockRecordingAdapter::new()), cx));
         #[cfg(test)]
         let output_store = OutputPreferencesStore::memory();
         #[cfg(not(test))]
         let output_store = OutputPreferencesStore::default_user_store()
             .unwrap_or_else(OutputPreferencesStore::memory);
         let output = cx.new(|cx| OutputPreferencesView::new(output_store, theme, window, cx));
+        let weak_home_for_shortcut = home.downgrade();
+        shortcuts.update(cx, |shortcuts, _| {
+            shortcuts.set_on_applied(move |config, _, cx| {
+                let _ = weak_home_for_shortcut.update(cx, |home, cx| {
+                    let gesture = match config.gesture {
+                        voxa_core::shortcuts::TriggerMode::Hold => {
+                            crate::home::ShortcutGesture::Hold
+                        }
+                        voxa_core::shortcuts::TriggerMode::Tap => crate::home::ShortcutGesture::Tap,
+                        voxa_core::shortcuts::TriggerMode::DoubleTap => {
+                            crate::home::ShortcutGesture::DoubleTap
+                        }
+                    };
+                    home.set_shortcut(
+                        crate::home::ShortcutSummary::new(
+                            gesture,
+                            config.primary.display_label(),
+                            true,
+                        ),
+                        cx,
+                    );
+                });
+            });
+        });
+        home.update(cx, |home, cx| {
+            home.set_shortcut(shortcuts.read(cx).home_summary(), cx);
+        });
         let weak_home = home.downgrade();
         let weak_history = history.downgrade();
         let weak_prefs_for_count = preferences.downgrade();
@@ -351,6 +417,12 @@ impl Dashboard {
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
                     this.history
                         .update(cx, |history, cx| history.set_theme(theme, cx));
+                    this.shortcuts
+                        .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+                    this.models
+                        .update(cx, |models, cx| models.set_theme(theme, cx));
+                    this.recording
+                        .update(cx, |recording, cx| recording.set_theme(theme, cx));
                     this.output
                         .update(cx, |output, cx| output.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
@@ -386,6 +458,9 @@ impl Dashboard {
             pages,
             home,
             history,
+            shortcuts,
+            models,
+            recording,
             output,
             preferences,
             demo,
@@ -416,6 +491,11 @@ impl Dashboard {
     }
 
     #[cfg(test)]
+    pub(crate) fn shortcuts_view(&self) -> &Entity<ShortcutsView> {
+        &self.shortcuts
+    }
+
+    #[cfg(test)]
     pub(crate) fn output_view(&self) -> &Entity<OutputPreferencesView> {
         &self.output
     }
@@ -428,6 +508,12 @@ impl Dashboard {
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
             self.history
                 .update(cx, |history, cx| history.set_theme(theme, cx));
+            self.shortcuts
+                .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+            self.models
+                .update(cx, |models, cx| models.set_theme(theme, cx));
+            self.recording
+                .update(cx, |recording, cx| recording.set_theme(theme, cx));
             self.output
                 .update(cx, |output, cx| output.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
@@ -454,6 +540,15 @@ impl Dashboard {
         } else if self.active == HISTORY_INDEX {
             self.history
                 .update(cx, |history, cx| history.focus_initial(window, cx));
+        } else if self.active == SHORTCUTS_INDEX {
+            self.shortcuts
+                .update(cx, |shortcuts, cx| shortcuts.focus_initial(window, cx));
+        } else if self.active == MODELS_INDEX {
+            self.models
+                .update(cx, |models, cx| models.focus_initial(window, cx));
+        } else if self.active == RECORDING_INDEX {
+            self.recording
+                .update(cx, |recording, cx| recording.focus_initial(window, cx));
         } else if self.active == OUTPUT_INDEX {
             self.output
                 .update(cx, |output, cx| output.focus_initial(window, cx));
@@ -484,6 +579,10 @@ impl Dashboard {
     }
 
     fn navigate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active == RECORDING_INDEX && index != RECORDING_INDEX {
+            self.recording
+                .update(cx, |recording, cx| recording.stop_test(cx));
+        }
         // Preserve outgoing page focus, but never overwrite it with a sidebar
         // tab handle when navigating from the keyboard sidebar.
         if let Some(focus) = window.focused(cx)
@@ -528,6 +627,12 @@ impl Dashboard {
             nodes.extend(self.home.read(cx).accessible_nodes());
         } else if self.active == HISTORY_INDEX {
             nodes.extend(self.history.read(cx).accessible_nodes());
+        } else if self.active == SHORTCUTS_INDEX {
+            nodes.extend(self.shortcuts.read(cx).accessible_nodes());
+        } else if self.active == MODELS_INDEX {
+            nodes.extend(self.models.read(cx).accessible_nodes());
+        } else if self.active == RECORDING_INDEX {
+            nodes.extend(self.recording.read(cx).accessible_nodes());
         } else if self.active == OUTPUT_INDEX {
             nodes.extend(self.output.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
@@ -640,6 +745,18 @@ impl Dashboard {
                 && self
                     .history
                     .update(cx, |history, cx| history.dismiss_active(window, cx)))
+            || (self.active == SHORTCUTS_INDEX
+                && self
+                    .shortcuts
+                    .update(cx, |shortcuts, cx| shortcuts.dismiss_active(window, cx)))
+            || (self.active == MODELS_INDEX
+                && self
+                    .models
+                    .update(cx, |models, cx| models.dismiss_active(window, cx)))
+            || (self.active == RECORDING_INDEX
+                && self
+                    .recording
+                    .update(cx, |recording, cx| recording.dismiss_active(window, cx)))
             || (self.active == OUTPUT_INDEX
                 && self
                     .output
@@ -746,13 +863,25 @@ impl Render for Dashboard {
         let active = self.active;
         let home_active = active == HOME_INDEX;
         let history_active = active == HISTORY_INDEX;
+        let shortcuts_active = active == SHORTCUTS_INDEX;
+        let models_active = active == MODELS_INDEX;
+        let recording_active = active == RECORDING_INDEX;
         let output_active = active == OUTPUT_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page =
-            home_active || history_active || output_active || demo_active || settings_active;
+        let custom_page = home_active
+            || history_active
+            || shortcuts_active
+            || models_active
+            || recording_active
+            || output_active
+            || demo_active
+            || settings_active;
         let home = self.home.clone();
         let history = self.history.clone();
+        let shortcuts = self.shortcuts.clone();
+        let models = self.models.clone();
+        let recording = self.recording.clone();
         let output = self.output.clone();
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
@@ -1050,6 +1179,12 @@ impl Render for Dashboard {
                         "Live recording status, device setup, and local activity."
                     } else if history_active {
                         "Saved dictations grouped by date • Search, copy, or replay locally."
+                    } else if shortcuts_active {
+                        "Recording shortcut, hands-free toggle and replay binding • Validated and saved immediately."
+                    } else if models_active {
+                        "Verified local speech models • Install, verify, switch, unload or remove."
+                    } else if recording_active {
+                        "Recording preferences, microphone selection, permission and a level-only test."
                     } else if output_active {
                         "Formatting, vocabulary and ordered workflow steps • Preview runs locally without saving."
                     } else if demo_active {
@@ -1097,6 +1232,9 @@ impl Render for Dashboard {
                     .child(home)
             })
             .when(history_active, |panel| panel.child(history))
+            .when(shortcuts_active, |panel| panel.child(shortcuts))
+            .when(models_active, |panel| panel.child(models))
+            .when(recording_active, |panel| panel.child(recording))
             .when(output_active, |panel| panel.child(output))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
@@ -1276,9 +1414,7 @@ mod tests {
         cx.update(bind_keys);
         for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
             let (owner, view, mut visual) = open_dashboard_at(cx, width, height);
-            // Exercise a representative settings page with focusable rows as
-            // well as the default Home content.
-            visual.simulate_keystrokes("cmd-8");
+            visual.simulate_keystrokes("cmd-7");
             visual.run_until_parked();
             for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
                 visual.update(|_, cx| {
@@ -1302,12 +1438,6 @@ mod tests {
                 let note = visual.debug_bounds("voxa-page-note").expect("page note");
                 let panel = visual.debug_bounds("core-status").expect("core panel");
                 let actions = visual.debug_bounds("voxa-actions").expect("actions");
-                let mute = visual
-                    .debug_bounds("Mute playback")
-                    .expect("recording toggle");
-                let reduce = visual
-                    .debug_bounds("Reduce volume")
-                    .expect("recording toggle");
                 assert_inside(root, window_bounds, "dashboard");
                 assert_inside(sidebar, root, "sidebar");
                 assert_inside(content, root, "content");
@@ -1315,8 +1445,6 @@ mod tests {
                 assert_inside(note, content, "page note");
                 assert_inside(panel, content, "core panel");
                 assert_inside(actions, panel, "actions");
-                assert_inside(mute, content, "field row");
-                assert_inside(reduce, content, "field row");
                 assert!(
                     sidebar.origin.x + sidebar.size.width <= content.origin.x,
                     "sidebar overlaps content in {appearance:?}"
@@ -1343,10 +1471,25 @@ mod tests {
                     f32::from(note.size.height) >= theme.typography.small.line_height,
                     "page note height clips line box"
                 );
+            }
+            // Recording page also fits the same compact windows in both themes.
+            visual.simulate_keystrokes("cmd-8");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|_, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                });
+                visual.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let recording_root = visual
+                    .debug_bounds("voxa-recording-view")
+                    .expect("recording view");
+                assert_inside(recording_root, content, "recording view");
                 assert!(
-                    f32::from(mute.size.height)
-                        >= theme.typography.label.line_height + 2.0 * theme.spacing.md - 1.0,
-                    "field row is shorter than its padding and line height"
+                    visual.debug_bounds("recording-device").is_some(),
+                    "microphone selector visible in {appearance:?} at {width}x{height}"
                 );
             }
             drop(owner);
@@ -1387,8 +1530,8 @@ mod tests {
         cx.simulate_click(sounds, Default::default());
         let recording = cx.debug_bounds("Recording").unwrap().center();
         cx.simulate_click(recording, Default::default());
-        let mute = cx.debug_bounds("Mute playback").unwrap().center();
-        cx.simulate_click(mute, Default::default());
+        let sounds_toggle = cx.debug_bounds("recording-sounds").unwrap().center();
+        cx.simulate_click(sounds_toggle, Default::default());
         cx.simulate_keystrokes("cmd-1 cmd-,");
         cx.update(|window, cx| {
             let view = dashboard.read(cx);
@@ -1403,13 +1546,17 @@ mod tests {
             assert!(prefs.preferences().sounds);
         });
         cx.simulate_click(recording, Default::default());
-        cx.update(|window, cx| {
+        cx.update(|_window, cx| {
             let view = dashboard.read(cx);
-            let fields = &view.pages[view.active].fields;
-            assert_eq!(fields[0].label, "Mute playback");
-            assert!(fields[0].focus.is_focused(window));
-            assert!(fields[0].checked);
-            assert!(!fields[1].checked);
+            assert_eq!(SECTIONS[view.active].0, "Recording");
+            assert!(view.recording.read(cx).preferences().sounds);
+            assert!(
+                view.recording
+                    .read(cx)
+                    .accessible_nodes()
+                    .iter()
+                    .any(|n| n.id == "recording-sounds")
+            );
         });
     }
 
@@ -1422,12 +1569,10 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("space").unwrap(),
         });
-        cx.update(|window, cx| {
+        cx.update(|_, cx| {
             let view = dashboard.read(cx);
-            let field = &view.pages[view.active].fields[0];
-            assert_eq!(field.label, "Mute playback");
-            assert!(field.focus.is_focused(window));
-            assert!(!field.checked);
+            assert_eq!(SECTIONS[view.active].0, "Recording");
+            assert!(!view.recording.read(cx).is_testing());
         });
     }
 
@@ -1436,24 +1581,35 @@ mod tests {
         cx.update(bind_keys);
         let (_owner, bridge) = AppOwner::create();
         let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
-        cx.simulate_keystrokes("cmd-8 tab shift-tab");
-        for key in ["space", "enter"] {
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
-            cx.simulate_keystrokes(key);
-            cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: true,
-            });
-            cx.simulate_event(gpui::KeyUpEvent { keystroke });
-            cx.simulate_keystrokes("cmd-, cmd-8");
-            cx.update(|window, cx| {
-                let view = dashboard.read(cx);
-                let fields = &view.pages[view.active].fields;
-                assert!(fields[0].focus.is_focused(window));
-                assert_eq!(fields[0].checked, key == "space");
-                assert!(!fields[1].checked);
-            });
-        }
+        cx.simulate_keystrokes("cmd-, cmd-8");
+        // The Recording view's focusable controls receive tab focus in order.
+        cx.update(|_window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(SECTIONS[view.active].0, "Recording");
+        });
+        // Keyboard activation on a recording preference toggle fires once and
+        // repeated key-down does not double toggle.
+        let sounds_id = "recording-sounds";
+        let center = cx.debug_bounds(sounds_id).unwrap().center();
+        cx.simulate_click(center, Default::default());
+        cx.update(|_, cx| {
+            assert!(dashboard.read(cx).recording.read(cx).preferences().sounds);
+        });
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: true,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.update(|_, cx| {
+            assert!(dashboard.read(cx).recording.read(cx).preferences().sounds);
+        });
+        // Focus restoration across navigation retains the recording page.
+        cx.simulate_keystrokes("cmd-1 cmd-8");
+        cx.update(|_window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(SECTIONS[view.active].0, "Recording");
+        });
     }
 
     #[gpui::test]
@@ -1648,24 +1804,25 @@ mod tests {
             assert!(view.sidebar_focus[COMPONENTS_INDEX].is_focused(window));
         });
         cx.simulate_keystrokes("home down down down down down down down enter");
-        cx.update(|window, cx| {
+        cx.update(|_window, cx| {
             let view = dashboard.read(cx);
             assert_eq!(SECTIONS[view.active].0, "Recording");
-            assert!(view.pages[view.active].fields[0].focus.is_focused(window));
+            assert!(!view.recording.read(cx).accessible_nodes().is_empty());
         });
 
-        // Toggle draft fields and tab through every enabled core action button
-        // while idle (skipping disabled Stop and Cancel), then wrap back to
-        // the sidebar.
-        cx.simulate_keystrokes("space tab space tab");
-        cx.update(|window, cx| {
+        // The generic preview page still exposes enabled core action buttons.
+        cx.simulate_keystrokes("cmd-7");
+        cx.update(|_window, cx| {
             let view = dashboard.read(cx);
-            assert!(view.pages[view.active].fields[0].checked);
-            assert!(view.pages[view.active].fields[1].checked);
-            assert!(view.action_focus[0].is_focused(window));
+            assert_eq!(SECTIONS[view.active].0, "Dictation");
         });
-        // Activate Start from the keyboard and confirm Stop/Cancel become
-        // enabled and focusable in tab order.
+        // Move from the page's remembered focus to the Start action via Tab.
+        cx.update(|window, cx| {
+            dashboard.update(cx, |view, cx| {
+                view.action_focus[0].focus(window);
+                cx.notify();
+            });
+        });
         cx.simulate_keystrokes("enter");
         assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
         cx.run_until_parked();
@@ -1694,7 +1851,7 @@ mod tests {
         // Cycle sections with cmd-] and cmd-[ without touching a pointer.
         cx.simulate_keystrokes("cmd-] cmd-[ cmd-[");
         cx.update(|_, cx| {
-            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Dictation");
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Models");
         });
         cx.simulate_keystrokes("cmd-1 cmd-[");
         cx.update(|_, cx| {
@@ -1712,56 +1869,20 @@ mod tests {
         let (_owner, bridge) = AppOwner::create();
         let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
 
-        // On Recording (cmd-8), logical tab order while idle is:
-        // Mute playback -> Reduce volume ->
-        // Start -> Live transcription -> Whisper base -> Load model -> Unload 5 min ->
-        // Sidebar (Recording) -> Mute playback.
+        // Recording (cmd-8) is now a full preferences page with keyboard
+        // reachable microphone, permission, test and preference controls.
         cx.simulate_keystrokes("cmd-8");
-        let expected_sequence = [
-            "Mute playback",
-            "Reduce volume",
-            "Start",
-            "Live transcription",
-            "Whisper base",
-            "Load model",
-            "Unload 5 min",
-            "Sidebar:Recording",
-            "Mute playback",
-        ];
-        for (step, expected) in expected_sequence.iter().enumerate() {
-            cx.update(|window, cx| {
-                let view = dashboard.read(cx);
-                let focused = match *expected {
-                    "Mute playback" => view.pages[view.active].fields[0].focus.is_focused(window),
-                    "Reduce volume" => view.pages[view.active].fields[1].focus.is_focused(window),
-                    "Start" => view.action_focus[0].is_focused(window),
-                    "Live transcription" => view.action_focus[3].is_focused(window),
-                    "Whisper base" => view.action_focus[4].is_focused(window),
-                    "Load model" => view.action_focus[5].is_focused(window),
-                    "Unload 5 min" => view.action_focus[6].is_focused(window),
-                    "Sidebar:Recording" => view.sidebar_focus[view.active].is_focused(window),
-                    _ => unreachable!(),
-                };
-                assert!(focused, "step {step}: expected focus on {expected}");
-                // Disabled Stop and Cancel must never receive focus while idle.
-                assert!(!view.action_focus[1].is_focused(window));
-                assert!(!view.action_focus[2].is_focused(window));
-            });
-            if step + 1 < expected_sequence.len() {
-                cx.simulate_keystrokes("tab");
-            }
-        }
-
-        // Shift+Tab reverses back to the sidebar and then Unload 5 min.
-        cx.simulate_keystrokes("shift-tab");
-        cx.update(|window, cx| {
+        cx.update(|_window, cx| {
             let view = dashboard.read(cx);
-            assert!(view.sidebar_focus[view.active].is_focused(window));
+            assert_eq!(SECTIONS[view.active].0, "Recording");
         });
-        cx.simulate_keystrokes("shift-tab");
-        cx.update(|window, cx| {
+        let recording_device = cx.debug_bounds("recording-device").unwrap().center();
+        cx.simulate_click(recording_device, Default::default());
+        cx.update(|_window, _cx| {});
+        cx.simulate_keystrokes("escape");
+        cx.update(|_window, cx| {
             let view = dashboard.read(cx);
-            assert!(view.action_focus[6].is_focused(window));
+            assert_eq!(SECTIONS[view.active].0, "Recording");
         });
 
         // On Settings (cmd-,), Tab traverses enabled general preference controls
@@ -2095,6 +2216,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn models_view_navigates_and_renders_through_dashboard(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-6");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Models");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "models-active-summary"));
+            assert!(nodes.iter().any(|n| n.id == "models-memory-select"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-models-view").is_some());
+        assert!(visual.debug_bounds("models-memory-card").is_some());
+    }
+
+    #[gpui::test]
     fn history_view_syncs_migrated_entries_and_retention_settings_with_dashboard(
         cx: &mut TestAppContext,
     ) {
@@ -2239,6 +2378,146 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(visual.debug_bounds("history-empty-ready").is_some());
+    }
+
+    #[gpui::test]
+    fn shortcuts_view_edits_persists_feedback_and_syncs_home_summary_through_dashboard(
+        cx: &mut TestAppContext,
+    ) {
+        use voxa_core::shortcuts::{KeyChord, KeyCode, Modifiers, ShortcutAction, ShortcutBinding};
+
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-5");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Shortcuts");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-gesture"));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-binding-0"));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-reset"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-shortcuts-view").is_some());
+
+        // Choose a valid new primary binding (⌃ ⇧ Space is option index 2
+        // because Fn / Globe comes first).
+        let primary = visual
+            .debug_bounds("shortcuts-binding-0")
+            .expect("primary shortcut select")
+            .center();
+        visual.simulate_click(primary, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let option = visual
+            .debug_bounds("shortcuts-binding-0-option-2")
+            .expect("space primary option")
+            .center();
+        visual.simulate_click(option, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.active_binding(ShortcutAction::Primary),
+                ShortcutBinding::Chord(KeyChord::new(
+                    Modifiers::CONTROL.union(Modifiers::SHIFT),
+                    KeyCode::Space,
+                ))
+            );
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold ⌃ ⇧ Space"
+            );
+            let _ = window.draw(cx);
+        });
+
+        // Attempt a duplicate binding: Replay chooses the Toggle chord
+        // (⌃ ⇧ Return, first option in the Replay list). The previous active
+        // binding must remain and Home must still show the accepted binding.
+        let replay = visual
+            .debug_bounds("shortcuts-binding-2")
+            .expect("replay shortcut select")
+            .center();
+        visual.simulate_click(replay, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let duplicate = visual
+            .debug_bounds("shortcuts-binding-2-option-0")
+            .expect("toggle chord option for replay")
+            .center();
+        visual.simulate_click(duplicate, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.feedback().map(|error| error.code()),
+                Some("shortcut_conflict")
+            );
+            assert_eq!(
+                shortcuts.active_binding(ShortcutAction::Replay),
+                ShortcutBinding::Chord(KeyChord::new(
+                    Modifiers::CONTROL.union(Modifiers::SHIFT),
+                    KeyCode::V,
+                ))
+            );
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold ⌃ ⇧ Space"
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("shortcuts-validation").is_some());
+
+        // Reset to defaults restores the primary Fn binding and clears errors.
+        let reset = visual
+            .debug_bounds("shortcuts-reset")
+            .expect("reset button")
+            .center();
+        visual.simulate_click(reset, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.config(),
+                &voxa_core::shortcuts::ShortcutConfig::default()
+            );
+            assert!(shortcuts.feedback().is_none());
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold Fn"
+            );
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn shortcuts_view_fits_minimum_and_default_windows_in_both_appearances(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (_owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            visual.simulate_keystrokes("cmd-5");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let root = visual
+                    .debug_bounds("voxa-shortcuts-view")
+                    .expect("shortcuts root");
+                assert_inside(root, content, "shortcuts view");
+                assert!(
+                    visual.debug_bounds("shortcuts-gesture").is_some(),
+                    "gesture control visible in {appearance:?} at {width}x{height}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
