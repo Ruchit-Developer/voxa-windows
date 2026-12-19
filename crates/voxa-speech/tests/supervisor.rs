@@ -998,3 +998,84 @@ fn stalled_pcm_write_recovers_even_with_a_pending_session() {
         .recv_timeout(LIMIT)
         .unwrap();
 }
+
+#[test]
+fn packaged_worker_in_path_with_spaces_verifies_and_supervises_end_to_end() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        timeout();
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "voxa-packaged-worker-{}-Voxa App (Test) 1.0",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let layout = voxa_speech_client::InstallLayout::current();
+    let (host_exe, worker_dst) = match layout {
+        voxa_speech_client::InstallLayout::MacOs => {
+            let bundle = root.join("Voxa App (Test).app");
+            (
+                bundle.join("Contents/MacOS/voxa"),
+                bundle.join("Contents/Helpers/voxa-speech"),
+            )
+        }
+        voxa_speech_client::InstallLayout::Windows => {
+            (root.join("voxa.exe"), root.join("voxa-speech.exe"))
+        }
+        voxa_speech_client::InstallLayout::Linux => {
+            (root.join("bin/voxa"), root.join("libexec/voxa/voxa-speech"))
+        }
+    };
+
+    std::fs::create_dir_all(host_exe.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(worker_dst.parent().unwrap()).unwrap();
+    std::fs::write(&host_exe, b"placeholder-host").unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_voxa-speech"), &worker_dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&worker_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Mismatched expected version must fail cleanly before supervising.
+    let mismatch = voxa_speech_client::WorkerLocator::new()
+        .with_expected_version(Some("9.9.9"))
+        .locate_from_host_exe(&host_exe);
+    assert_eq!(
+        mismatch,
+        Err(voxa_speech_client::WorkerLocatorError::VersionMismatch {
+            expected: "9.9.9".to_owned(),
+            found: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        })
+    );
+
+    // Matching version and protocol succeeds and supervises the real binary.
+    let located = voxa_speech_client::WorkerLocator::new()
+        .locate_from_host_exe(&host_exe)
+        .unwrap();
+    assert_eq!(located.worker_version(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        located.protocol_version(),
+        Some(voxa_speech_protocol::PROTOCOL_VERSION)
+    );
+
+    let mut supervisor = WorkerSupervisor::from_located_worker(&located);
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    assert!(supervisor.is_ready());
+    let pong = supervisor
+        .client()
+        .unwrap()
+        .ping()
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    assert!(matches!(pong, Event::Pong { .. }));
+
+    let done = supervisor.request_stop().unwrap();
+    assert!(done.recv_timeout(LIMIT).is_ok());
+    wait_dead(pid);
+    let _ = std::fs::remove_dir_all(&root);
+}
