@@ -225,7 +225,9 @@ impl LifecycleRouter {
                 self.finish_teardown();
                 MessageDisposition::handled(0)
             }
-            WindowMessage::Unhandled { .. } => MessageDisposition::DefaultWindowProc,
+            WindowMessage::HotKey { .. } | WindowMessage::Unhandled { .. } => {
+                MessageDisposition::DefaultWindowProc
+            }
         }
     }
 

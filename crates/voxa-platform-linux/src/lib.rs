@@ -15,6 +15,7 @@ pub mod capabilities;
 mod native;
 pub mod platform;
 pub mod session;
+pub mod shortcuts;
 
 pub use capabilities::{
     CapabilityProbe, LinuxCapabilities, PortalInterface, REMOTE_DESKTOP_KEYBOARD_DEVICE,
@@ -25,6 +26,14 @@ pub use capabilities::{
 pub use native::{WaylandPortal, XTest};
 pub use platform::{ClipboardLease, LinuxPlatform, ShortcutRegistration};
 pub use session::{Compositor, SessionBackend, SessionEnv, SessionInfo, detect_session};
+pub use shortcuts::{
+    LinuxNativeError, LinuxShortcutBackend, LinuxShortcutController, LinuxShortcutOps,
+    LinuxShortcutToken, PortalShortcutSignal, X11_BAD_ACCESS, X11_CONTROL_MASK, X11_LOCK_MASK,
+    X11_MOD1_MASK, X11_MOD2_MASK, X11_MOD4_MASK, X11_SHIFT_MASK, x11_keysym, x11_modifiers,
+    xdg_portal_trigger,
+};
+#[cfg(target_os = "linux")]
+pub use shortcuts::{WaylandGlobalShortcutsClient, X11KeyGrabber};
 
 #[cfg(any(target_os = "linux", test))]
 use voxa_platform::Unavailable;
