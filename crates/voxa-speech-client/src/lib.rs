@@ -34,7 +34,9 @@ use voxa_speech_protocol::{
 };
 use voxa_speech_transport as transport;
 
+pub mod import;
 mod supervisor;
+pub use import::SpeechImportBackend;
 pub use supervisor::{SupervisorState, SupervisorStatus, WorkerFailureKind, WorkerSupervisor};
 
 /// Maximum number of unexpected events retained for callers to inspect.
@@ -1267,6 +1269,38 @@ impl AudioSession {
         self.recv_until(deadline_after(timeout))
     }
 
+    /// Receive the next stream event while checking `cancelled` between
+    /// bounded waits. A cancellation sends cooperative worker cancellation and
+    /// abandons this request instead of waiting for the next event. The
+    /// request's configured deadline still applies.
+    pub fn recv_or_cancelled(
+        &mut self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Event, ClientError> {
+        if self.terminal {
+            return Err(ClientError::RequestFinished);
+        }
+        self.check_cancelled()?;
+        loop {
+            if cancelled() {
+                self.expire();
+                return Err(ClientError::Cancelled {
+                    request_id: self.request_id,
+                });
+            }
+            let Some(remaining) = remaining_until(self.deadline) else {
+                self.expire();
+                return Err(ClientError::Timeout);
+            };
+            let wait = remaining.min(Duration::from_millis(10));
+            match self.receiver.recv_timeout(wait) {
+                Ok(delivery) => return self.finish_delivery(delivery),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(ClientError::Disconnected),
+            }
+        }
+    }
+
     /// Use a fresh deadline for subsequent receives and terminal waits on this
     /// session. This lets callers enforce a separate finalization budget after
     /// the audio stream has been fully sent.
@@ -1295,6 +1329,10 @@ impl AudioSession {
                 return Err(ClientError::Timeout);
             }
         };
+        self.finish_delivery(delivery)
+    }
+
+    fn finish_delivery(&mut self, delivery: Delivery) -> Result<Event, ClientError> {
         if matches!(&delivery, Delivery::Event(event) if event.is_terminal())
             || matches!(&delivery, Delivery::Error(_))
         {

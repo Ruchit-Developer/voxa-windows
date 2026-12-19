@@ -5,6 +5,7 @@ pub mod delivery;
 pub mod dispatch;
 pub mod ducking;
 mod event;
+pub mod import;
 pub mod lifecycle;
 pub mod overlay;
 pub mod preview;
@@ -22,6 +23,12 @@ pub use ducking::{
     RestoreOutcome,
 };
 pub use event::{AppEvent, InputChange};
+pub use import::{
+    IMPORT_AUDIO_CHUNK_SAMPLES, ImportAudioChunk, ImportAudioInfo, ImportAudioSource,
+    ImportBackend, ImportBackendError, ImportBackendEvent, ImportBackendRequest, ImportError,
+    ImportEvent, ImportId, ImportProgress, ImportRequest, ImportWorkflow, ImportedTranscript,
+    TranscriptExportFormat,
+};
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
 pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
 pub use protection::{BlockedDelivery, DeliveryAccess, PreviewAccess, ProtectionPolicy};

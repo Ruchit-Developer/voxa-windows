@@ -21,6 +21,7 @@ whisper-metal = ["whisper", "voxa-speech-engine/whisper-metal"]
 
 [dev-dependencies]
 voxa-core.workspace = true
+voxa-audio.workspace = true
 voxa-speech-client.workspace = true
 # Baseline comparison in the fixture-gated Whisper worker tests.
 transcribe-cpp.workspace = true
