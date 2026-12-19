@@ -12,6 +12,7 @@ use crate::{
     },
     history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
+    models::{MemoryModelAdapter, ModelsView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     shortcuts::{MockShortcutAdapter, ShortcutsView},
     theme::{StyledText, Theme, ThemeAppearance},
@@ -47,6 +48,7 @@ const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
 const SHORTCUTS_INDEX: usize = 4;
+const MODELS_INDEX: usize = 5;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
@@ -130,6 +132,7 @@ pub struct Dashboard {
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
     shortcuts: Entity<ShortcutsView>,
+    models: Entity<ModelsView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -226,6 +229,9 @@ impl Dashboard {
                             .shortcuts
                             .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
                         dashboard
+                            .models
+                            .update(cx, |models, cx| models.set_theme(theme, cx));
+                        dashboard
                             .demo
                             .update(cx, |demo, cx| demo.set_theme(theme, cx));
                         cx.notify();
@@ -251,6 +257,15 @@ impl Dashboard {
                 Box::new(MockShortcutAdapter::new(
                     voxa_core::shortcuts::ShortcutConfig::default_config(),
                 )),
+                window,
+                cx,
+            )
+        });
+        let models = cx.new(|cx| {
+            ModelsView::new(
+                theme,
+                Box::new(MemoryModelAdapter::new()),
+                bridge.clone(),
                 window,
                 cx,
             )
@@ -384,6 +399,8 @@ impl Dashboard {
                         .update(cx, |history, cx| history.set_theme(theme, cx));
                     this.shortcuts
                         .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+                    this.models
+                        .update(cx, |models, cx| models.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
@@ -418,6 +435,7 @@ impl Dashboard {
             home,
             history,
             shortcuts,
+            models,
             preferences,
             demo,
             bridge,
@@ -461,6 +479,8 @@ impl Dashboard {
                 .update(cx, |history, cx| history.set_theme(theme, cx));
             self.shortcuts
                 .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+            self.models
+                .update(cx, |models, cx| models.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             self.preferences
                 .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
@@ -488,6 +508,9 @@ impl Dashboard {
         } else if self.active == SHORTCUTS_INDEX {
             self.shortcuts
                 .update(cx, |shortcuts, cx| shortcuts.focus_initial(window, cx));
+        } else if self.active == MODELS_INDEX {
+            self.models
+                .update(cx, |models, cx| models.focus_initial(window, cx));
         } else if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
@@ -561,6 +584,8 @@ impl Dashboard {
             nodes.extend(self.history.read(cx).accessible_nodes());
         } else if self.active == SHORTCUTS_INDEX {
             nodes.extend(self.shortcuts.read(cx).accessible_nodes());
+        } else if self.active == MODELS_INDEX {
+            nodes.extend(self.models.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
         } else if self.active == SETTINGS_INDEX {
@@ -675,6 +700,10 @@ impl Dashboard {
                 && self
                     .shortcuts
                     .update(cx, |shortcuts, cx| shortcuts.dismiss_active(window, cx)))
+            || (self.active == MODELS_INDEX
+                && self
+                    .models
+                    .update(cx, |models, cx| models.dismiss_active(window, cx)))
             || (self.active == SETTINGS_INDEX
                 && self
                     .preferences
@@ -778,13 +807,19 @@ impl Render for Dashboard {
         let home_active = active == HOME_INDEX;
         let history_active = active == HISTORY_INDEX;
         let shortcuts_active = active == SHORTCUTS_INDEX;
+        let models_active = active == MODELS_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page =
-            home_active || history_active || shortcuts_active || demo_active || settings_active;
+        let custom_page = home_active
+            || history_active
+            || shortcuts_active
+            || models_active
+            || demo_active
+            || settings_active;
         let home = self.home.clone();
         let history = self.history.clone();
         let shortcuts = self.shortcuts.clone();
+        let models = self.models.clone();
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -1083,6 +1118,8 @@ impl Render for Dashboard {
                         "Saved dictations grouped by date • Search, copy, or replay locally."
                     } else if shortcuts_active {
                         "Recording shortcut, hands-free toggle and replay binding • Validated and saved immediately."
+                    } else if models_active {
+                        "Verified local speech models • Install, verify, switch, unload or remove."
                     } else if demo_active {
                         "Interactive component gallery • Draft state only."
                     } else if settings_active {
@@ -1129,6 +1166,7 @@ impl Render for Dashboard {
             })
             .when(history_active, |panel| panel.child(history))
             .when(shortcuts_active, |panel| panel.child(shortcuts))
+            .when(models_active, |panel| panel.child(models))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
             .when(!custom_page, |panel| {
@@ -2045,6 +2083,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn models_view_navigates_and_renders_through_dashboard(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-6");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Models");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "models-active-summary"));
+            assert!(nodes.iter().any(|n| n.id == "models-memory-select"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-models-view").is_some());
+        assert!(visual.debug_bounds("models-memory-card").is_some());
     }
 
     #[gpui::test]
