@@ -37,6 +37,11 @@
 //! without truncating retry data, replay yields the exact same PCM sequence
 //! after worker death, and cleanup removes temporary audio after success,
 //! cancellation or expiry.
+//!
+//! [`InputMeter`] and [`MeterPublisher`] publish live input levels and waveform
+//! data at a bounded audio-time rate directly from offered capture frames. They
+//! run independently of transcription, and each subscriber observes only the
+//! latest reading so a slow UI consumer never delays the capture callback.
 
 #![forbid(unsafe_code)]
 
@@ -44,6 +49,13 @@ mod devices;
 pub use devices::{
     InputDevice, InputDeviceId, InputDeviceProvider, InputSelection, InputSelectionStatus,
     InputSelector, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES, MAX_INPUT_DEVICES, TestInputDevices,
+};
+
+mod meter;
+pub use meter::{
+    CLIPPING_SAMPLE_THRESHOLD, DEFAULT_METER_INTERVAL, DEFAULT_WAVEFORM_BINS, InputMeter,
+    MAX_METER_INTERVAL, MAX_WAVEFORM_BINS, MIN_METER_INTERVAL, MeterConfig, MeterPublisher,
+    MeterReading, MeterSource, MeterSubscription,
 };
 
 mod normalize;
@@ -67,7 +79,7 @@ pub use session::{
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
@@ -412,6 +424,24 @@ impl QueueMetrics {
 pub struct CaptureSink {
     sender: SyncSender<CaptureFrame>,
     metrics: Arc<QueueMetrics>,
+    meter: Option<Arc<CaptureMeter>>,
+}
+
+struct CaptureMeter {
+    meter: Mutex<InputMeter>,
+    publisher: MeterPublisher,
+}
+
+impl CaptureMeter {
+    fn observe(&self, frame: &CaptureFrame) {
+        let readings = {
+            let mut meter = self.meter.lock().unwrap();
+            meter.push_frame(frame)
+        };
+        for reading in readings {
+            self.publisher.publish(reading);
+        }
+    }
 }
 
 impl CaptureSink {
@@ -421,9 +451,17 @@ impl CaptureSink {
     /// Offer one frame. Returns `true` when queued and `false` when the queue
     /// was full or disconnected. Never blocks. A `false` result means audio was
     /// lost and is reflected in [`CaptureSink::metrics`].
+    ///
+    /// When metering was requested for this queue, every offered frame is also
+    /// analyzed before queue acceptance. Metering therefore reflects live
+    /// input even while the bounded audio queue is full or a UI subscriber is
+    /// slow, and each subscriber receives only the latest reading.
     pub fn offer(&self, frame: CaptureFrame) -> bool {
         let started = Instant::now();
         let reserved = self.metrics.reserve();
+        if let Some(meter) = &self.meter {
+            meter.observe(&frame);
+        }
         let accepted = self.sender.try_send(frame).is_ok();
         let elapsed = started.elapsed();
         self.metrics.record(elapsed, accepted, reserved);
@@ -445,6 +483,12 @@ impl CaptureSink {
     /// drops this sink.
     pub(crate) fn metrics_handle(&self) -> Arc<QueueMetrics> {
         self.metrics.clone()
+    }
+
+    /// Live metering subscription when this queue was created with
+    /// [`capture_queue_with_meter`].
+    pub fn meter_source(&self) -> Option<MeterSource> {
+        self.meter.as_ref().map(|meter| meter.publisher.source())
     }
 }
 
@@ -499,17 +543,56 @@ impl CaptureReceiver {
 
 /// Create a bounded capture queue. `capacity` must be greater than zero.
 pub fn capture_queue(capacity: usize) -> Result<(CaptureSink, CaptureReceiver), CaptureError> {
+    let (sink, receiver, _) = create_capture_queue(capacity, None)?;
+    Ok((sink, receiver))
+}
+
+/// Create a bounded capture queue with live input metering.
+///
+/// Every frame offered through the returned sink updates the meter before the
+/// bounded queue accepts or drops it, so metering stays live independently of
+/// transcription backpressure. The returned [`MeterSource`] exposes latest
+/// readings and coalescing subscriptions.
+pub fn capture_queue_with_meter(
+    capacity: usize,
+    config: MeterConfig,
+) -> Result<(CaptureSink, CaptureReceiver, MeterSource), CaptureError> {
+    let (sink, receiver, source) = create_capture_queue(capacity, Some(config))?;
+    Ok((sink, receiver, source.expect("meter source is created")))
+}
+
+fn create_capture_queue(
+    capacity: usize,
+    meter_config: Option<MeterConfig>,
+) -> Result<(CaptureSink, CaptureReceiver, Option<MeterSource>), CaptureError> {
     if capacity == 0 {
         return Err(CaptureError::InvalidConfiguration);
     }
     let (sender, receiver) = mpsc::sync_channel(capacity);
     let metrics = Arc::new(QueueMetrics::new(capacity));
+    let (meter, source) = match meter_config {
+        Some(config) => {
+            let input_meter = InputMeter::new(config)?;
+            let publisher = MeterPublisher::new();
+            let source = publisher.source();
+            (
+                Some(Arc::new(CaptureMeter {
+                    meter: Mutex::new(input_meter),
+                    publisher,
+                })),
+                Some(source),
+            )
+        }
+        None => (None, None),
+    };
     Ok((
         CaptureSink {
             sender,
             metrics: metrics.clone(),
+            meter,
         },
         CaptureReceiver { receiver, metrics },
+        source,
     ))
 }
 
