@@ -391,6 +391,7 @@ pub struct ShortcutManager<B: ShortcutBackend> {
     next_native_id: u32,
     entries: BTreeMap<ShortcutId, RegisteredEntry<B::Token>>,
     native_to_logical: BTreeMap<ShortcutId, ShortcutId>,
+    pending_tokens: BTreeMap<ShortcutId, B::Token>,
 }
 
 impl<B: ShortcutBackend> ShortcutManager<B> {
@@ -401,6 +402,7 @@ impl<B: ShortcutBackend> ShortcutManager<B> {
             next_native_id: 1,
             entries: BTreeMap::new(),
             native_to_logical: BTreeMap::new(),
+            pending_tokens: BTreeMap::new(),
         }
     }
 
@@ -618,6 +620,137 @@ impl<B: ShortcutBackend> ShortcutManager<B> {
         Ok(release)
     }
 
+    /// Atomically rebind several active shortcuts in one operation.
+    ///
+    /// Every candidate specification is validated and checked for conflicts
+    /// against unchanged registrations before any native call. New OS chords
+    /// are registered first; if one fails, every newly registered native chord
+    /// is unregistered and no active binding is modified. Only after all new
+    /// registrations succeed are existing entries updated and obsolete native
+    /// tokens released. Synthetic release events are returned for held
+    /// shortcuts whose chord or mode changed.
+    pub fn rebind_batch(
+        &mut self,
+        updates: &[(ShortcutId, ShortcutSpec)],
+    ) -> Result<Vec<ShortcutEvent>, ShortcutError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen: Vec<ShortcutId> = Vec::with_capacity(updates.len());
+        for (id, spec) in updates {
+            if seen.contains(id) {
+                return Err(ShortcutError::InvalidSpec);
+            }
+            seen.push(*id);
+            if !spec.chord.is_valid() {
+                return Err(ShortcutError::InvalidSpec);
+            }
+            if !self.entries.contains_key(id) {
+                return Err(ShortcutError::NotFound(*id));
+            }
+        }
+        // Local conflicts against registrations that are not being changed.
+        for (id, spec) in updates {
+            let known_id = *id;
+            if let Some(conflict) = self.find_chord_conflict(spec.chord, Some(known_id)) {
+                if let ShortcutError::Conflict { existing_id, .. } = conflict
+                    && updates.iter().any(|(other_id, _)| *other_id == existing_id)
+                {
+                    // Both registrations are being updated in this batch; the
+                    // duplicate-chord check below covers the resulting state.
+                } else {
+                    return Err(conflict);
+                }
+            }
+        }
+        // Also reject two updated entries selecting the same chord.
+        for (index, (_, first)) in updates.iter().enumerate() {
+            for (_, second) in &updates[index + 1..] {
+                if first.chord == second.chord {
+                    let first_id = updates[index].0;
+                    let spec = *first;
+                    return Err(ShortcutError::Conflict {
+                        existing_id: first_id,
+                        existing_action: spec.action,
+                        chord: spec.chord,
+                    });
+                }
+            }
+        }
+
+        self.backend
+            .availability()
+            .map_err(ShortcutError::Unavailable)?;
+
+        // Stage new native registrations. None of these mutate active entries.
+        let mut staged: Vec<(ShortcutId, ShortcutId, KeyChord, Option<ShortcutSpec>)> =
+            Vec::with_capacity(updates.len());
+        for (id, spec) in updates {
+            let old_chord = self
+                .entries
+                .get(id)
+                .map(|entry| entry.spec.chord)
+                .ok_or(ShortcutError::NotFound(*id))?;
+            if old_chord == spec.chord {
+                // Same chord: no native registration change required.
+                continue;
+            }
+            let native_id = self.alloc_native_id();
+            match self.backend.register_native(native_id, spec.chord) {
+                Ok(token) => {
+                    staged.push((*id, native_id, spec.chord, Some(*spec)));
+                    // Temporarily remember the new token so a later failure can
+                    // unregister it through the same backend API.
+                    self.pending_tokens.insert(native_id, token);
+                }
+                Err(error) => {
+                    for (native_id, _, _, _) in staged.iter().rev() {
+                        if let Some(token) = self.pending_tokens.remove(native_id) {
+                            self.backend.unregister_native(token);
+                        }
+                    }
+                    return Err(map_backend_error(error, spec.chord));
+                }
+            }
+        }
+
+        let mut releases = Vec::new();
+        for (id, spec) in updates {
+            let Some(entry) = self.entries.get_mut(id) else {
+                continue;
+            };
+            let changed_chord = entry.spec.chord != spec.chord;
+            let changed_mode = entry.spec.mode != spec.mode;
+            if !changed_chord && !changed_mode {
+                continue;
+            }
+            if let Some(event) = synthetic_release_if_held(*id, entry) {
+                releases.push(event);
+            }
+            if changed_chord {
+                let Some((_, native_id, _, _)) =
+                    staged.iter().find(|(logical, _, _, _)| logical == id)
+                else {
+                    continue;
+                };
+                let new_native_id = *native_id;
+                let Some(new_token) = self.pending_tokens.remove(&new_native_id) else {
+                    continue;
+                };
+                let old_native_id = entry.native_id;
+                let old_token = std::mem::replace(&mut entry.token, new_token);
+                entry.native_id = new_native_id;
+                self.native_to_logical.remove(&old_native_id);
+                self.native_to_logical.insert(new_native_id, *id);
+                self.backend.unregister_native(old_token);
+            }
+            entry.spec = *spec;
+            entry.is_pressed = false;
+            entry.toggle_active = false;
+        }
+        Ok(releases)
+    }
+
     /// Process a physical key edge delivered by the OS backend for `native_id`.
     ///
     /// Late events for unregistered or superseded native IDs are ignored.
@@ -751,6 +884,10 @@ impl<B: ShortcutBackend> ShortcutManager<B> {
 impl<B: ShortcutBackend> Drop for ShortcutManager<B> {
     fn drop(&mut self) {
         let _ = self.unregister_all();
+        let pending = std::mem::take(&mut self.pending_tokens);
+        for (_, token) in pending {
+            self.backend.unregister_native(token);
+        }
     }
 }
 

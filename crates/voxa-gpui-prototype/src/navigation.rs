@@ -14,6 +14,7 @@ use crate::{
     home::{HomeState, HomeView},
     models::{MemoryModelAdapter, ModelsView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
+    shortcuts::{MockShortcutAdapter, ShortcutsView},
     theme::{StyledText, Theme, ThemeAppearance},
 };
 use gpui::{
@@ -46,6 +47,7 @@ const SECTIONS: [(&str, &str, &[&str]); 14] = [
 const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
+const SHORTCUTS_INDEX: usize = 4;
 const MODELS_INDEX: usize = 5;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
@@ -129,6 +131,7 @@ pub struct Dashboard {
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    shortcuts: Entity<ShortcutsView>,
     models: Entity<ModelsView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
@@ -223,6 +226,9 @@ impl Dashboard {
                             .history
                             .update(cx, |history, cx| history.set_theme(theme, cx));
                         dashboard
+                            .shortcuts
+                            .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
+                        dashboard
                             .models
                             .update(cx, |models, cx| models.set_theme(theme, cx));
                         dashboard
@@ -245,6 +251,16 @@ impl Dashboard {
         let initial_history_state =
             HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
         let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
+        let shortcuts = cx.new(|cx| {
+            ShortcutsView::new(
+                theme,
+                Box::new(MockShortcutAdapter::new(
+                    voxa_core::shortcuts::ShortcutConfig::default_config(),
+                )),
+                window,
+                cx,
+            )
+        });
         let models = cx.new(|cx| {
             ModelsView::new(
                 theme,
@@ -253,6 +269,33 @@ impl Dashboard {
                 window,
                 cx,
             )
+        });
+        let weak_home_for_shortcut = home.downgrade();
+        shortcuts.update(cx, |shortcuts, _| {
+            shortcuts.set_on_applied(move |config, _, cx| {
+                let _ = weak_home_for_shortcut.update(cx, |home, cx| {
+                    let gesture = match config.gesture {
+                        voxa_core::shortcuts::TriggerMode::Hold => {
+                            crate::home::ShortcutGesture::Hold
+                        }
+                        voxa_core::shortcuts::TriggerMode::Tap => crate::home::ShortcutGesture::Tap,
+                        voxa_core::shortcuts::TriggerMode::DoubleTap => {
+                            crate::home::ShortcutGesture::DoubleTap
+                        }
+                    };
+                    home.set_shortcut(
+                        crate::home::ShortcutSummary::new(
+                            gesture,
+                            config.primary.display_label(),
+                            true,
+                        ),
+                        cx,
+                    );
+                });
+            });
+        });
+        home.update(cx, |home, cx| {
+            home.set_shortcut(shortcuts.read(cx).home_summary(), cx);
         });
         let weak_home = home.downgrade();
         let weak_history = history.downgrade();
@@ -354,6 +397,8 @@ impl Dashboard {
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
                     this.history
                         .update(cx, |history, cx| history.set_theme(theme, cx));
+                    this.shortcuts
+                        .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
                     this.models
                         .update(cx, |models, cx| models.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
@@ -389,6 +434,7 @@ impl Dashboard {
             pages,
             home,
             history,
+            shortcuts,
             models,
             preferences,
             demo,
@@ -419,6 +465,11 @@ impl Dashboard {
     }
 
     #[cfg(test)]
+    pub(crate) fn shortcuts_view(&self) -> &Entity<ShortcutsView> {
+        &self.shortcuts
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_appearance(&mut self, appearance: ThemeAppearance, cx: &mut Context<Self>) {
         let theme = Theme::from_appearance(appearance);
         if self.theme != theme {
@@ -426,6 +477,8 @@ impl Dashboard {
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
             self.history
                 .update(cx, |history, cx| history.set_theme(theme, cx));
+            self.shortcuts
+                .update(cx, |shortcuts, cx| shortcuts.set_theme(theme, cx));
             self.models
                 .update(cx, |models, cx| models.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
@@ -452,6 +505,9 @@ impl Dashboard {
         } else if self.active == HISTORY_INDEX {
             self.history
                 .update(cx, |history, cx| history.focus_initial(window, cx));
+        } else if self.active == SHORTCUTS_INDEX {
+            self.shortcuts
+                .update(cx, |shortcuts, cx| shortcuts.focus_initial(window, cx));
         } else if self.active == MODELS_INDEX {
             self.models
                 .update(cx, |models, cx| models.focus_initial(window, cx));
@@ -526,6 +582,8 @@ impl Dashboard {
             nodes.extend(self.home.read(cx).accessible_nodes());
         } else if self.active == HISTORY_INDEX {
             nodes.extend(self.history.read(cx).accessible_nodes());
+        } else if self.active == SHORTCUTS_INDEX {
+            nodes.extend(self.shortcuts.read(cx).accessible_nodes());
         } else if self.active == MODELS_INDEX {
             nodes.extend(self.models.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
@@ -638,6 +696,10 @@ impl Dashboard {
                 && self
                     .history
                     .update(cx, |history, cx| history.dismiss_active(window, cx)))
+            || (self.active == SHORTCUTS_INDEX
+                && self
+                    .shortcuts
+                    .update(cx, |shortcuts, cx| shortcuts.dismiss_active(window, cx)))
             || (self.active == MODELS_INDEX
                 && self
                     .models
@@ -744,15 +806,20 @@ impl Render for Dashboard {
         let active = self.active;
         let home_active = active == HOME_INDEX;
         let history_active = active == HISTORY_INDEX;
+        let shortcuts_active = active == SHORTCUTS_INDEX;
         let models_active = active == MODELS_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page =
-            home_active || history_active || models_active || demo_active || settings_active;
+        let custom_page = home_active
+            || history_active
+            || shortcuts_active
+            || models_active
+            || demo_active
+            || settings_active;
         let home = self.home.clone();
         let history = self.history.clone();
+        let shortcuts = self.shortcuts.clone();
         let models = self.models.clone();
-
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -1049,6 +1116,8 @@ impl Render for Dashboard {
                         "Live recording status, device setup, and local activity."
                     } else if history_active {
                         "Saved dictations grouped by date • Search, copy, or replay locally."
+                    } else if shortcuts_active {
+                        "Recording shortcut, hands-free toggle and replay binding • Validated and saved immediately."
                     } else if models_active {
                         "Verified local speech models • Install, verify, switch, unload or remove."
                     } else if demo_active {
@@ -1096,6 +1165,7 @@ impl Render for Dashboard {
                     .child(home)
             })
             .when(history_active, |panel| panel.child(history))
+            .when(shortcuts_active, |panel| panel.child(shortcuts))
             .when(models_active, |panel| panel.child(models))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
@@ -2178,6 +2248,146 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(visual.debug_bounds("history-empty-ready").is_some());
+    }
+
+    #[gpui::test]
+    fn shortcuts_view_edits_persists_feedback_and_syncs_home_summary_through_dashboard(
+        cx: &mut TestAppContext,
+    ) {
+        use voxa_core::shortcuts::{KeyChord, KeyCode, Modifiers, ShortcutAction, ShortcutBinding};
+
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-5");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Shortcuts");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-gesture"));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-binding-0"));
+            assert!(nodes.iter().any(|n| n.id == "shortcuts-reset"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-shortcuts-view").is_some());
+
+        // Choose a valid new primary binding (⌃ ⇧ Space is option index 2
+        // because Fn / Globe comes first).
+        let primary = visual
+            .debug_bounds("shortcuts-binding-0")
+            .expect("primary shortcut select")
+            .center();
+        visual.simulate_click(primary, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let option = visual
+            .debug_bounds("shortcuts-binding-0-option-2")
+            .expect("space primary option")
+            .center();
+        visual.simulate_click(option, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.active_binding(ShortcutAction::Primary),
+                ShortcutBinding::Chord(KeyChord::new(
+                    Modifiers::CONTROL.union(Modifiers::SHIFT),
+                    KeyCode::Space,
+                ))
+            );
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold ⌃ ⇧ Space"
+            );
+            let _ = window.draw(cx);
+        });
+
+        // Attempt a duplicate binding: Replay chooses the Toggle chord
+        // (⌃ ⇧ Return, first option in the Replay list). The previous active
+        // binding must remain and Home must still show the accepted binding.
+        let replay = visual
+            .debug_bounds("shortcuts-binding-2")
+            .expect("replay shortcut select")
+            .center();
+        visual.simulate_click(replay, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let duplicate = visual
+            .debug_bounds("shortcuts-binding-2-option-0")
+            .expect("toggle chord option for replay")
+            .center();
+        visual.simulate_click(duplicate, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.feedback().map(|error| error.code()),
+                Some("shortcut_conflict")
+            );
+            assert_eq!(
+                shortcuts.active_binding(ShortcutAction::Replay),
+                ShortcutBinding::Chord(KeyChord::new(
+                    Modifiers::CONTROL.union(Modifiers::SHIFT),
+                    KeyCode::V,
+                ))
+            );
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold ⌃ ⇧ Space"
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("shortcuts-validation").is_some());
+
+        // Reset to defaults restores the primary Fn binding and clears errors.
+        let reset = visual
+            .debug_bounds("shortcuts-reset")
+            .expect("reset button")
+            .center();
+        visual.simulate_click(reset, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let shortcuts = view.shortcuts_view().read(cx);
+            assert_eq!(
+                shortcuts.config(),
+                &voxa_core::shortcuts::ShortcutConfig::default()
+            );
+            assert!(shortcuts.feedback().is_none());
+            assert_eq!(
+                view.home.read(cx).state().shortcut.display_label(),
+                "Hold Fn"
+            );
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn shortcuts_view_fits_minimum_and_default_windows_in_both_appearances(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (_owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            visual.simulate_keystrokes("cmd-5");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let root = visual
+                    .debug_bounds("voxa-shortcuts-view")
+                    .expect("shortcuts root");
+                assert_inside(root, content, "shortcuts view");
+                assert!(
+                    visual.debug_bounds("shortcuts-gesture").is_some(),
+                    "gesture control visible in {appearance:?} at {width}x{height}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
