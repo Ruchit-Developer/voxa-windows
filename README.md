@@ -4,6 +4,8 @@ Offline-first desktop dictation built with Rust, GPUI, Parakeet, and Whisper.
 
 Hold a shortcut, speak, release it, and your words appear once where you were typing—locally, with zero cloud speech services.
 
+![Voxa dashboard](docs/images/voxa-dashboard.jpg)
+
 - **Private by default**: Speech recognition runs locally on your machine. Transcripts, audio, and clipboard contents stay out of routine logs and diagnostics.
 - **Destination-safe delivery**: Automatic paste rechecks focus and protected/password fields immediately before pasting, stages text locally (never synced over Universal Clipboard), and restores your previous clipboard while preserving newer copies.
 - **Reliable cancellation**: Pressing `Esc` discards the active session immediately so late results never paste.
