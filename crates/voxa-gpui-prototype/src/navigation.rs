@@ -10,6 +10,7 @@ use crate::{
         DialogState, ModalDialog, NotificationBanner, NotificationCenter, ProgressIndicator,
         ProgressMode, ProgressOperation, ProgressTracker, RetryAction, ServiceFailure,
     },
+    preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     theme::{StyledText, Theme, ThemeAppearance},
 };
 use gpui::{
@@ -34,10 +35,11 @@ const SECTIONS: [(&str, &str, &[&str]); 13] = [
     ("Intelligence", "9", &[]),
     ("Output", "0", &[]),
     ("Meetings", "j", &[]),
-    ("Settings", ",", &["Sound cues", "Launch at login"]),
+    ("Settings", ",", &[]),
     ("Components", "shift-c", &[]),
 ];
 
+const SETTINGS_INDEX: usize = 11;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
 
 fn key_label(key: &str) -> String {
@@ -116,6 +118,7 @@ pub struct Dashboard {
     sidebar_focus: [FocusHandle; SECTIONS.len()],
     action_focus: [FocusHandle; CORE_ACTION_LABELS.len()],
     pages: [Page; SECTIONS.len()],
+    preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
     snapshot: Option<UiSnapshot>,
@@ -134,6 +137,26 @@ pub struct Dashboard {
 
 impl Dashboard {
     pub fn new(bridge: AppBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        let store = PreferencesStore::memory();
+        #[cfg(not(test))]
+        let store = PreferencesStore::default_user_store().unwrap_or_else(PreferencesStore::memory);
+        Self::new_with_preferences(
+            bridge,
+            store,
+            GeneralCapabilities::prototype_default(),
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_with_preferences(
+        bridge: AppBridge,
+        store: PreferencesStore,
+        capabilities: GeneralCapabilities,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sidebar_focus = std::array::from_fn(|i| cx.focus_handle().tab_stop(i == 0));
         let action_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let mut focus_subscriptions = Vec::new();
@@ -164,15 +187,45 @@ impl Dashboard {
             Page { last_focus, fields }
         });
         pages[0].last_focus.focus(window);
-        let theme = Theme::for_window(window);
+        let initial_theme = Theme::for_window(window);
+        let preferences = cx.new(|cx| {
+            GeneralPreferencesView::new(
+                store,
+                capabilities,
+                initial_theme,
+                bridge.clone(),
+                window,
+                cx,
+            )
+        });
+        let weak_dashboard = cx.weak_entity();
+        preferences.update(cx, |prefs, _| {
+            prefs.set_on_appearance_change(move |appearance, _, cx| {
+                let _ = weak_dashboard.update(cx, |dashboard, cx| {
+                    let theme = Theme::from_appearance(appearance);
+                    if dashboard.theme != theme {
+                        dashboard.theme = theme;
+                        dashboard
+                            .demo
+                            .update(cx, |demo, cx| demo.set_theme(theme, cx));
+                        cx.notify();
+                    }
+                });
+            });
+        });
+        let theme = Theme::from_appearance(preferences.read(cx).resolved_appearance());
         let demo = cx.new(|cx| ComponentDemo::new(theme, cx));
         let dialog_confirm_focus = cx.focus_handle().tab_stop(true);
         let dialog_cancel_focus = cx.focus_handle().tab_stop(true);
         let appearance_subscription =
             cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
-                let appearance = ThemeAppearance::from(window.appearance());
-                if this.theme.appearance != appearance {
-                    let theme = Theme::from_appearance(appearance);
+                let system_appearance = ThemeAppearance::from(window.appearance());
+                this.preferences.update(cx, |prefs, cx| {
+                    prefs.set_system_appearance(system_appearance, cx);
+                });
+                let resolved = this.preferences.read(cx).resolved_appearance();
+                if this.theme.appearance != resolved {
+                    let theme = Theme::from_appearance(resolved);
                     this.theme = theme;
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
@@ -205,6 +258,7 @@ impl Dashboard {
             sidebar_focus,
             action_focus,
             pages,
+            preferences,
             demo,
             bridge,
             snapshot: None,
@@ -238,6 +292,8 @@ impl Dashboard {
         if self.theme != theme {
             self.theme = theme;
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
+            self.preferences
+                .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
             cx.notify();
         }
     }
@@ -256,6 +312,9 @@ impl Dashboard {
         if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
+        } else if self.active == SETTINGS_INDEX {
+            self.preferences
+                .update(cx, |prefs, cx| prefs.focus_initial(window, cx));
         } else {
             self.pages[self.active].last_focus.focus(window);
         }
@@ -319,6 +378,8 @@ impl Dashboard {
         ));
         if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
+        } else if self.active == SETTINGS_INDEX {
+            nodes.extend(self.preferences.read(cx).accessible_nodes());
         } else {
             for field in &self.pages[self.active].fields {
                 nodes.push(
@@ -421,6 +482,10 @@ impl Dashboard {
             && self
                 .demo
                 .update(cx, |demo, cx| demo.dismiss_active(window, cx)))
+            || (self.active == SETTINGS_INDEX
+                && self
+                    .preferences
+                    .update(cx, |prefs, cx| prefs.dismiss_active(window, cx)))
             || self.notifications.dismiss_topmost().is_some()
         {
             cx.notify();
@@ -518,7 +583,10 @@ impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
         let demo_active = active == COMPONENTS_INDEX;
+        let settings_active = active == SETTINGS_INDEX;
+        let custom_page = demo_active || settings_active;
         let demo = self.demo.clone();
+        let preferences = self.preferences.clone();
         let theme = self.theme;
         let page = &self.pages[active];
         let sidebar = div()
@@ -789,7 +857,7 @@ impl Render for Dashboard {
             .min_w(px(0.))
             .p(px(theme.spacing.xl))
             .gap(px(theme.spacing.md))
-            .when(page.fields.is_empty() && !demo_active, |panel| {
+            .when(page.fields.is_empty() && !custom_page, |panel| {
                 panel.track_focus(&page.last_focus)
             })
             .child(
@@ -809,14 +877,17 @@ impl Render for Dashboard {
                     .whitespace_normal()
                     .child(if demo_active {
                         "Interactive component gallery • Draft state only."
+                    } else if settings_active {
+                        "General preferences • Validated and saved automatically."
                     } else if page.fields.is_empty() {
-                        "Navigation preview • Try Settings or Recording to edit a draft."
+                        "Navigation preview • Try Settings or Recording to edit."
                     } else {
                         "Preview only • Changes are discarded when you close this window."
                     }),
             )
             .when(demo_active, |panel| panel.child(demo))
-            .when(!demo_active, |panel| {
+            .when(settings_active, |panel| panel.child(preferences))
+            .when(!custom_page, |panel| {
                 panel.children(page.fields.iter().enumerate().map(|(i, field)| {
                     let focus = theme.palette.border_focus;
                     let focus_shadows = theme.focus_ring_shadows();
@@ -865,7 +936,7 @@ impl Render for Dashboard {
                         }))
                 }))
             })
-            .when(!demo_active, |panel| panel.child(core_panel));
+            .when(!custom_page, |panel| panel.child(core_panel));
         div()
             .id("voxa-dashboard")
             .debug_selector(|| "voxa-dashboard".to_owned())
@@ -1099,8 +1170,8 @@ mod tests {
         let (_owner, bridge) = AppOwner::create();
         let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
         cx.simulate_keystrokes("cmd-,");
-        let login = cx.debug_bounds("Launch at login").unwrap().center();
-        cx.simulate_click(login, Default::default());
+        let sounds = cx.debug_bounds("prefs-sounds").unwrap().center();
+        cx.simulate_click(sounds, Default::default());
         let recording = cx.debug_bounds("Recording").unwrap().center();
         cx.simulate_click(recording, Default::default());
         let mute = cx.debug_bounds("Mute playback").unwrap().center();
@@ -1108,11 +1179,15 @@ mod tests {
         cx.simulate_keystrokes("cmd-1 cmd-,");
         cx.update(|window, cx| {
             let view = dashboard.read(cx);
-            let fields = &view.pages[view.active].fields;
-            assert_eq!(fields[1].label, "Launch at login");
-            assert!(fields[1].focus.is_focused(window));
-            assert!(fields[1].checked);
-            assert!(!fields[0].checked);
+            let prefs = view.preferences.read(cx);
+            let sounds_focus = prefs
+                .focus_handles()
+                .into_iter()
+                .find(|(id, _)| *id == "prefs-sounds")
+                .unwrap()
+                .1;
+            assert!(sounds_focus.is_focused(window));
+            assert!(prefs.preferences().sounds);
         });
         cx.simulate_click(recording, Default::default());
         cx.update(|window, cx| {
@@ -1424,33 +1499,34 @@ mod tests {
         let (_owner, bridge) = AppOwner::create();
         let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
 
-        // On Settings (cmd-,), logical tab order while idle is:
-        // Sidebar (Settings) -> Sound cues -> Launch at login ->
-        // Start -> Live transcription -> Whisper base -> Load model -> Unload 5 min -> Sidebar.
-        cx.simulate_keystrokes("cmd-,");
+        // On Recording (cmd-8), logical tab order while idle is:
+        // Mute playback -> Reduce volume ->
+        // Start -> Live transcription -> Whisper base -> Load model -> Unload 5 min ->
+        // Sidebar (Recording) -> Mute playback.
+        cx.simulate_keystrokes("cmd-8");
         let expected_sequence = [
-            "Sound cues",
-            "Launch at login",
+            "Mute playback",
+            "Reduce volume",
             "Start",
             "Live transcription",
             "Whisper base",
             "Load model",
             "Unload 5 min",
-            "Sidebar:Settings",
-            "Sound cues",
+            "Sidebar:Recording",
+            "Mute playback",
         ];
         for (step, expected) in expected_sequence.iter().enumerate() {
             cx.update(|window, cx| {
                 let view = dashboard.read(cx);
                 let focused = match *expected {
-                    "Sound cues" => view.pages[view.active].fields[0].focus.is_focused(window),
-                    "Launch at login" => view.pages[view.active].fields[1].focus.is_focused(window),
+                    "Mute playback" => view.pages[view.active].fields[0].focus.is_focused(window),
+                    "Reduce volume" => view.pages[view.active].fields[1].focus.is_focused(window),
                     "Start" => view.action_focus[0].is_focused(window),
                     "Live transcription" => view.action_focus[3].is_focused(window),
                     "Whisper base" => view.action_focus[4].is_focused(window),
                     "Load model" => view.action_focus[5].is_focused(window),
                     "Unload 5 min" => view.action_focus[6].is_focused(window),
-                    "Sidebar:Settings" => view.sidebar_focus[view.active].is_focused(window),
+                    "Sidebar:Recording" => view.sidebar_focus[view.active].is_focused(window),
                     _ => unreachable!(),
                 };
                 assert!(focused, "step {step}: expected focus on {expected}");
@@ -1475,6 +1551,61 @@ mod tests {
             assert!(view.action_focus[6].is_focused(window));
         });
 
+        // On Settings (cmd-,), Tab traverses enabled general preference controls
+        // and skips disabled Launch at login, then wraps through the sidebar.
+        cx.simulate_keystrokes("cmd-,");
+        let settings_sequence = [
+            "prefs-appearance",
+            "prefs-sounds",
+            "prefs-live-transcription",
+            "prefs-idle-unload",
+            "prefs-save-history",
+            "prefs-save-raw",
+            "prefs-history-limit",
+            "prefs-apply-history-limit",
+            "prefs-history-days",
+            "prefs-pause-media",
+            "prefs-duck-playback",
+            "Sidebar:Settings",
+            "prefs-appearance",
+        ];
+        for (step, expected) in settings_sequence.iter().enumerate() {
+            cx.update(|window, cx| {
+                let view = dashboard.read(cx);
+                let handles = view.preferences.read(cx).focus_handles();
+                let focused = if *expected == "Sidebar:Settings" {
+                    view.sidebar_focus[view.active].is_focused(window)
+                } else {
+                    handles
+                        .iter()
+                        .find(|(id, _)| id == expected)
+                        .expect("known preference focus handle")
+                        .1
+                        .is_focused(window)
+                };
+                assert!(
+                    focused,
+                    "settings step {step}: expected focus on {expected}"
+                );
+                // Disabled launch-at-login must never receive focus.
+                let login_handle = &handles
+                    .iter()
+                    .find(|(id, _)| *id == "prefs-launch-at-login")
+                    .unwrap()
+                    .1;
+                assert!(!login_handle.is_focused(window));
+            });
+            if step + 1 < settings_sequence.len() {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+
+        // Toggle Sounds via keyboard Space on Settings.
+        cx.simulate_keystrokes("tab space");
+        cx.update(|_, cx| {
+            assert!(dashboard.read(cx).preferences.read(cx).preferences().sounds);
+        });
+
         // Validate accessibility tree across representative pages.
         for key in ["cmd-1", "cmd-8", "cmd-,", "cmd-shift-c"] {
             cx.simulate_keystrokes(key);
@@ -1489,5 +1620,77 @@ mod tests {
                 assert!(nodes.iter().any(|node| node.role == AccessibleRole::Main));
             });
         }
+    }
+
+    #[gpui::test]
+    fn dashboard_settings_appearance_change_persists_across_restart_and_escape_closes_select(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "voxa-gpui-dashboard-prefs-restart-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let store_path = temp_dir.join("general-preferences-v1.json");
+
+        let (_owner1, bridge1) = AppOwner::create();
+        let store1 = PreferencesStore::file(&store_path);
+        let (dashboard1, cx1) = cx.add_window_view(|window, cx| {
+            Dashboard::new_with_preferences(
+                bridge1,
+                store1,
+                GeneralCapabilities::prototype_default(),
+                window,
+                cx,
+            )
+        });
+        cx1.simulate_keystrokes("cmd-,");
+
+        // Open Appearance dropdown and verify Escape closes it cleanly.
+        let trigger = cx1
+            .debug_bounds("prefs-appearance-trigger")
+            .expect("appearance select trigger")
+            .center();
+        cx1.simulate_click(trigger, Default::default());
+        assert!(cx1.debug_bounds("prefs-appearance-option-2").is_some());
+        cx1.simulate_keystrokes("escape");
+        assert!(cx1.debug_bounds("prefs-appearance-option-2").is_none());
+
+        // Reopen and choose Dark (index 2); Dashboard theme switches immediately.
+        cx1.simulate_click(trigger, Default::default());
+        let dark_option = cx1
+            .debug_bounds("prefs-appearance-option-2")
+            .expect("dark appearance option")
+            .center();
+        cx1.simulate_click(dark_option, Default::default());
+        cx1.update(|_, cx| {
+            assert_eq!(
+                dashboard1.read(cx).theme().appearance,
+                ThemeAppearance::Dark
+            );
+        });
+
+        // Reopen a fresh Dashboard against the same file and verify Dark survives restart.
+        let (_owner2, bridge2) = AppOwner::create();
+        let store2 = PreferencesStore::file(&store_path);
+        let (dashboard2, cx2) = cx.add_window_view(|window, cx| {
+            Dashboard::new_with_preferences(
+                bridge2,
+                store2,
+                GeneralCapabilities::prototype_default(),
+                window,
+                cx,
+            )
+        });
+        cx2.update(|_, cx| {
+            assert_eq!(
+                dashboard2.read(cx).theme().appearance,
+                ThemeAppearance::Dark
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
