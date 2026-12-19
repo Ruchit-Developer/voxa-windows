@@ -1,9 +1,12 @@
 use crate::demo::ComponentDemo;
 use crate::{
     bridge::{
-        AppBridge, BridgeSubscription, CancelRecording, DispatchError, LoadSelectedModel,
-        SelectModel, SetIdleUnloadMinutes, SetLiveTranscription, SnapshotUpdate, StartRecording,
-        StopRecording,
+        AppBridge, BridgeSubscription, CancelRecording, LoadSelectedModel, SelectModel,
+        SetIdleUnloadMinutes, SetLiveTranscription, SnapshotUpdate, StartRecording, StopRecording,
+    },
+    feedback::{
+        DialogState, ModalDialog, NotificationBanner, NotificationCenter, ProgressIndicator,
+        ProgressMode, ProgressOperation, ProgressTracker, RetryAction, ServiceFailure,
     },
     theme::{StyledText, Theme, ThemeAppearance},
 };
@@ -12,7 +15,7 @@ use gpui::{
     px,
 };
 use voxa_core::{
-    AppCommand, AppError, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
+    AppCommand, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
 };
 
 // Match the View and application menus in src/mac.m. The prototype owns
@@ -47,13 +50,14 @@ fn key_label(key: &str) -> String {
 #[action(namespace = voxa, no_json)]
 struct Navigate(usize);
 
-actions!(voxa, [CloseWindow, NextField, PreviousField]);
+actions!(voxa, [CloseWindow, NextField, PreviousField, DismissActive]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("tab", NextField, None),
         KeyBinding::new("shift-tab", PreviousField, None),
+        KeyBinding::new("escape", DismissActive, None),
     ]);
     cx.bind_keys(
         SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
@@ -87,7 +91,12 @@ pub struct Dashboard {
     bridge: AppBridge,
     snapshot: Option<UiSnapshot>,
     connection: Connection,
-    dispatch_error: Option<DispatchError>,
+    last_command: Option<AppCommand>,
+    notifications: NotificationCenter,
+    dialog: Option<DialogState>,
+    dialog_return_focus: Option<FocusHandle>,
+    dialog_confirm_focus: FocusHandle,
+    dialog_cancel_focus: FocusHandle,
     theme: Theme,
     _appearance_subscription: Subscription,
     _subscription: Option<BridgeSubscription>,
@@ -112,6 +121,8 @@ impl Dashboard {
         pages[0].last_focus.focus(window);
         let theme = Theme::for_window(window);
         let demo = cx.new(|cx| ComponentDemo::new(theme, cx));
+        let dialog_confirm_focus = cx.focus_handle().tab_stop(true);
+        let dialog_cancel_focus = cx.focus_handle().tab_stop(true);
         let appearance_subscription =
             cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
                 let appearance = ThemeAppearance::from(window.appearance());
@@ -124,11 +135,23 @@ impl Dashboard {
             });
         let subscription = bridge.subscribe(cx, |this: &mut Self, update, _cx| match update {
             SnapshotUpdate::Snapshot(snapshot) => {
+                let previous_error = this.snapshot.and_then(|previous| previous.error);
                 this.snapshot = Some(snapshot);
                 this.connection = Connection::Connected;
+                if let Some(error) = snapshot.error
+                    && previous_error != Some(error)
+                {
+                    this.notifications
+                        .push_failure(ServiceFailure::from_app_error(
+                            error,
+                            snapshot.recording.session(),
+                        ));
+                }
             }
             SnapshotUpdate::Disconnected => {
                 this.connection = Connection::Disconnected;
+                this.notifications
+                    .push_failure(ServiceFailure::CoreDisconnected);
             }
         });
         Self {
@@ -138,7 +161,12 @@ impl Dashboard {
             bridge,
             snapshot: None,
             connection: Connection::Connecting,
-            dispatch_error: None,
+            last_command: None,
+            notifications: NotificationCenter::default(),
+            dialog: None,
+            dialog_return_focus: None,
+            dialog_confirm_focus,
+            dialog_cancel_focus,
             theme,
             _appearance_subscription: appearance_subscription,
             _subscription: Some(subscription),
@@ -185,12 +213,108 @@ impl Dashboard {
     }
 
     fn dispatch<A: Into<AppCommand>>(&mut self, action: A, cx: &mut Context<Self>) {
-        match self.bridge.dispatch_action(action) {
-            Ok(()) => self.dispatch_error = None,
-            Err(error) => self.dispatch_error = Some(error),
+        let command = action.into();
+        self.last_command = Some(command);
+        if let Err(error) = self.bridge.dispatch_action(command) {
+            self.notifications
+                .push_failure(ServiceFailure::from_dispatch_error(error));
         }
         cx.notify();
     }
+
+    fn retry_failure(&mut self, action: RetryAction, cx: &mut Context<Self>) {
+        match action {
+            RetryAction::ReloadModel | RetryAction::RetryDownload => {
+                self.dispatch(AppCommand::LoadSelectedModel, cx);
+            }
+            RetryAction::RetryRecording => {
+                self.dispatch(AppCommand::StartRecording, cx);
+            }
+            RetryAction::RetryCommand => {
+                if let Some(command) = self.last_command {
+                    self.dispatch(command, cx);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Used by confirmation flows and tests.
+    pub(crate) fn open_dialog(
+        &mut self,
+        dialog: DialogState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog_return_focus = window.focused(cx);
+        self.dialog = Some(dialog);
+        self.dialog_cancel_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        if let Some(focus) = self.dialog_return_focus.take() {
+            focus.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn dismiss_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            self.close_dialog(window, cx);
+        } else if (self.active == COMPONENTS_INDEX
+            && self
+                .demo
+                .update(cx, |demo, cx| demo.dismiss_active(window, cx)))
+            || self.notifications.dismiss_topmost().is_some()
+        {
+            cx.notify();
+        }
+    }
+}
+
+fn snapshot_progress(snapshot: UiSnapshot) -> Option<ProgressOperation> {
+    let mut tracker = ProgressTracker::new();
+    match snapshot.recording {
+        RecordingState::Finalizing { .. } => {
+            let id = tracker.start(
+                "Finalizing recording",
+                Some("Preparing captured audio for transcription…"),
+                ProgressMode::Indeterminate,
+                true,
+            );
+            return tracker.get(id).copied();
+        }
+        RecordingState::Inferring { .. } => {
+            let id = tracker.start(
+                "Transcribing speech",
+                Some("Running local speech recognition…"),
+                ProgressMode::Indeterminate,
+                true,
+            );
+            return tracker.get(id).copied();
+        }
+        RecordingState::Delivering { .. } => {
+            let id = tracker.start(
+                "Delivering transcript",
+                Some("Verifying destination before insertion…"),
+                ProgressMode::Indeterminate,
+                true,
+            );
+            return tracker.get(id).copied();
+        }
+        RecordingState::Idle | RecordingState::Recording { .. } => {}
+    }
+    if snapshot.worker == WorkerReadiness::Starting {
+        let id = tracker.start(
+            "Loading speech model",
+            Some("Starting local speech worker…"),
+            ProgressMode::Indeterminate,
+            false,
+        );
+        return tracker.get(id).copied();
+    }
+    None
 }
 
 fn recording_label(recording: RecordingState) -> String {
@@ -218,23 +342,6 @@ fn model_label(model: ModelSelection) -> &'static str {
         ModelSelection::WhisperBase => "Whisper Base",
         ModelSelection::WhisperSmall => "Whisper Small",
         ModelSelection::Custom => "Custom",
-    }
-}
-
-fn app_error_label(error: AppError) -> &'static str {
-    match error {
-        AppError::WorkerUnavailable => "Worker unavailable.",
-        AppError::ModelUnavailable => "Model unavailable.",
-        AppError::CaptureFailed => "Microphone capture failed.",
-        AppError::TranscriptionFailed => "Transcription failed.",
-        AppError::DeliveryBlocked => "Text delivery was blocked.",
-    }
-}
-
-fn dispatch_error_label(error: DispatchError) -> &'static str {
-    match error {
-        DispatchError::Full => "Command queue is full; try again.",
-        DispatchError::Disconnected => "Application core is disconnected.",
     }
 }
 
@@ -342,8 +449,9 @@ impl Render for Dashboard {
             (Connection::Disconnected, None) => "Core disconnected".to_owned(),
             (Connection::Connected, None) => "Core connected".to_owned(),
         };
-        let app_error = self.snapshot.and_then(|snapshot| snapshot.error);
-        let dispatch_error = self.dispatch_error;
+        let active_progress = self.snapshot.and_then(snapshot_progress);
+        let notifications: Vec<_> = self.notifications.items().to_vec();
+        let active_dialog = self.dialog;
         let core_panel = div()
             .id("core-status")
             .debug_selector(|| "core-status".to_owned())
@@ -361,22 +469,38 @@ impl Render for Dashboard {
                     .text_color(theme.palette.text_secondary)
                     .child(status),
             )
-            .when_some(app_error, |panel, error| {
+            .when_some(active_progress, |panel, operation| {
                 panel.child(
-                    div()
-                        .text_token(theme.typography.small)
-                        .text_color(theme.palette.danger)
-                        .child(app_error_label(error)),
+                    ProgressIndicator::new(theme, "dashboard-progress", operation).on_cancel(
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(session) = active_session {
+                                this.dispatch(AppCommand::CancelRecording(session), cx);
+                            }
+                            this.pages[this.active].last_focus.focus(window);
+                        }),
+                    ),
                 )
             })
-            .when_some(dispatch_error, |panel, error| {
-                panel.child(
-                    div()
-                        .text_token(theme.typography.small)
-                        .text_color(theme.palette.danger)
-                        .child(dispatch_error_label(error)),
-                )
-            })
+            .children(notifications.into_iter().map(|item| {
+                let id = item.id();
+                let banner_id = format!("dashboard-notification-{}", id.get());
+                let retry_action = item.retry_action();
+                let mut banner = NotificationBanner::new(theme, banner_id, item).on_dismiss(
+                    cx.listener(move |this, _, window, cx| {
+                        this.notifications.dismiss(id);
+                        this.pages[this.active].last_focus.focus(window);
+                        cx.notify();
+                    }),
+                );
+                if let Some(action) = retry_action {
+                    banner = banner.on_retry(cx.listener(move |this, _, window, cx| {
+                        this.notifications.dismiss(id);
+                        this.pages[this.active].last_focus.focus(window);
+                        this.retry_failure(action, cx);
+                    }));
+                }
+                banner
+            }))
             .child(
                 div()
                     .id("voxa-actions")
@@ -519,6 +643,7 @@ impl Render for Dashboard {
         div()
             .id("voxa-dashboard")
             .debug_selector(|| "voxa-dashboard".to_owned())
+            .relative()
             .size_full()
             .flex()
             .bg(theme.palette.canvas)
@@ -526,6 +651,9 @@ impl Render for Dashboard {
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &NextField, window, _| window.focus_next())
             .on_action(|_: &PreviousField, window, _| window.focus_prev())
+            .on_action(
+                cx.listener(|this, _: &DismissActive, window, cx| this.dismiss_active(window, cx)),
+            )
             .on_action(cx.listener(|this, action: &Navigate, window, cx| {
                 this.navigate(action.0, window, cx)
             }))
@@ -554,6 +682,22 @@ impl Render for Dashboard {
             )
             .child(sidebar)
             .child(content)
+            .when_some(active_dialog, |root, dialog| {
+                root.child(
+                    ModalDialog::new(
+                        theme,
+                        dialog,
+                        self.dialog_confirm_focus.clone(),
+                        self.dialog_cancel_focus.clone(),
+                    )
+                    .on_confirm(cx.listener(|this, _, window, cx| {
+                        this.close_dialog(window, cx);
+                    }))
+                    .on_cancel(cx.listener(|this, _, window, cx| {
+                        this.close_dialog(window, cx);
+                    })),
+                )
+            })
     }
 }
 
@@ -824,6 +968,137 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(dashboard.read(cx).connection, Connection::Disconnected);
+            assert!(
+                dashboard
+                    .read(cx)
+                    .notifications
+                    .diagnostic_summary()
+                    .contains("core_disconnected")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dashboard_surfaces_service_failures_with_retry_escape_dismissal_and_progress_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        use voxa_core::{AppError, AppEvent};
+
+        cx.update(bind_keys);
+        let (mut owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 570.0);
+
+        // Start a recording and move to Finalizing to verify nonblocking progress + cancel.
+        visual.dispatch_action(StartRecording);
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        visual.run_until_parked();
+        let session = visual.update(|_, cx| {
+            dashboard
+                .read(cx)
+                .snapshot
+                .unwrap()
+                .recording
+                .session()
+                .unwrap()
+        });
+        visual.dispatch_action(StopRecording(session));
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("dashboard-progress").is_some());
+        let cancel = visual
+            .debug_bounds("dashboard-progress-cancel")
+            .expect("progress cancel button")
+            .center();
+        visual.simulate_click(cancel, Default::default());
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let snapshot = dashboard.read(cx).snapshot.unwrap();
+            assert_eq!(snapshot.recording, RecordingState::Idle);
+            assert!(snapshot_progress(snapshot).is_none());
+            let _ = window.draw(cx);
+        });
+
+        // Trigger a service failure through AppOwner; verify redacted notification + Retry.
+        visual.dispatch_action(StartRecording);
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        visual.run_until_parked();
+        let failed_session = owner.active_session().unwrap();
+        let secret = "private-dictated-secret-xyz";
+        let _ = owner.accept_event(AppEvent::RecordingStarted(failed_session));
+        let _ = owner.accept_event(AppEvent::Partial {
+            session: failed_session,
+            sequence: 1,
+            text: secret.to_owned(),
+        });
+        let _ = owner.accept_event(AppEvent::Failed {
+            session: failed_session,
+            error: AppError::WorkerUnavailable,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(view.notifications.len(), 1);
+            let summary = view.notifications.diagnostic_summary();
+            assert!(summary.contains("worker_unavailable"));
+            assert!(!summary.contains(secret));
+            let _ = window.draw(cx);
+        });
+        let notification_id = visual.update(|_, cx| {
+            dashboard
+                .read(cx)
+                .notifications
+                .topmost()
+                .unwrap()
+                .id()
+                .get()
+        });
+        assert_eq!(notification_id, 1);
+        let retry = visual
+            .debug_bounds("dashboard-notification-1-retry")
+            .expect("retry button")
+            .center();
+        visual.simulate_click(retry, Default::default());
+        // Retry for WorkerUnavailable dispatches LoadSelectedModel and clears the banner.
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.notifications.is_empty());
+            assert_eq!(view.snapshot.unwrap().worker, WorkerReadiness::Starting);
+        });
+
+        // Open a dialog while a notification is also present; Escape dismisses dialog first,
+        // then a second Escape dismisses the notification.
+        visual.update(|window, cx| {
+            dashboard.update(cx, |view, cx| {
+                view.notifications
+                    .push_failure(ServiceFailure::ModelDownloadFailed);
+                view.open_dialog(
+                    DialogState::confirm(
+                        "dashboard-confirm",
+                        "Reload worker?",
+                        "Reloading stops any pending download.",
+                        "Reload",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("dashboard-confirm-card").is_some());
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.dialog.is_none());
+            assert_eq!(view.notifications.len(), 1);
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| {
+            assert!(dashboard.read(cx).notifications.is_empty());
         });
     }
 }
