@@ -3,6 +3,7 @@ members = [
     "crates/voxa-audio",
     "crates/voxa-core",
     "crates/voxa-gpui-prototype",
+    "crates/voxa-models",
     "crates/voxa-platform",
     "crates/voxa-platform-macos",
     "crates/voxa-platform-windows",
@@ -22,6 +23,7 @@ voxa-speech-protocol = { path = "crates/voxa-speech-protocol" }
 voxa-speech-client = { path = "crates/voxa-speech-client" }
 voxa-speech-transport = { path = "crates/voxa-speech-transport" }
 voxa-speech-engine = { path = "crates/voxa-speech-engine" }
+voxa-models = { path = "crates/voxa-models" }
 voxa-platform = { path = "crates/voxa-platform" }
 voxa-platform-macos = { path = "crates/voxa-platform-macos" }
 anyhow = "1"

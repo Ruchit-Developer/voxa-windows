@@ -1,0 +1,14 @@
+[package]
+name = "voxa-models"
+version = "0.1.0"
+edition = "2024"
+description = "Verified local speech model download, installation and removal"
+publish = false
+
+[lib]
+name = "voxa_models"
+path = "src/lib.rs"
+
+[dependencies]
+sha2 = { workspace = true }
+voxa-platform = { workspace = true }

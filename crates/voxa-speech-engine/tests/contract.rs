@@ -133,6 +133,16 @@ fn lifecycle_transitions_reject_unload_and_reload_during_work() {
 }
 
 #[test]
+fn mock_engine_does_not_claim_a_native_backend() {
+    let mut engine = MockEngine::new();
+    assert_eq!(engine.active_backend(), None);
+    engine
+        .load_model(EngineModel::ParakeetUnifiedEnglish)
+        .unwrap();
+    assert_eq!(engine.active_backend(), None);
+}
+
+#[test]
 fn unknown_models_are_reported_as_unsupported() {
     let mut engine = MockEngine::new().with_models(vec![metadata(
         EngineModel::ParakeetUnifiedEnglish,

@@ -178,6 +178,10 @@ pub struct RequestId(u64);
 impl RequestId {
     /// First valid request identifier.
     pub const FIRST: Self = Self(1);
+    /// Reserved request identifier for worker-originated idle-timeout
+    /// `model_unloaded` events. It never names a client request, and client
+    /// allocators stop before allocating it.
+    pub const IDLE_UNLOAD: Self = Self(u64::MAX);
 
     /// Construct a nonzero request ID. Zero is reserved as "no request".
     pub fn new(value: u64) -> Result<Self, ProtocolError> {
@@ -219,6 +223,10 @@ impl RequestIdAllocator {
     /// process. Keep this allocator across worker restarts.
     pub fn allocate(&mut self) -> Result<RequestId, ProtocolError> {
         let value = self.next.ok_or(ProtocolError::RequestIdsExhausted)?;
+        if value == RequestId::IDLE_UNLOAD.0 {
+            self.next = None;
+            return Err(ProtocolError::RequestIdsExhausted);
+        }
         let id = RequestId(value);
         self.next = value.checked_add(1);
         Ok(id)
@@ -711,7 +719,10 @@ pub enum Event {
         model: ModelSpec,
         audio: AudioFormat,
     },
-    /// Model was unloaded, either explicitly or after idle timeout.
+    /// Model was unloaded. An explicit unload echoes the `UnloadModel` request
+    /// ID; an idle-timeout unload uses the reserved
+    /// [`RequestId::IDLE_UNLOAD`] identifier because no client request caused
+    /// it.
     ModelUnloaded { request_id: RequestId },
     /// Worker accepted `BeginAudio` and is ready for PCM chunks.
     AudioAccepted {

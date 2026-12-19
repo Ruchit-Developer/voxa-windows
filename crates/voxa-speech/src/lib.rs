@@ -10,10 +10,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::HashSet, fmt, io};
+use std::{
+    collections::HashSet,
+    fmt, io,
+    time::{Duration, Instant},
+};
 use voxa_speech_engine::{
-    EngineError, EngineLifecycle, EngineModel, LanguageHint as EngineLanguageHint, MockEngine,
-    SpeechEngine, TranscriptionRequest,
+    ComputeBackend, EngineError, EngineLifecycle, EngineModel, LanguageHint as EngineLanguageHint,
+    MockEngine, SpeechEngine, TranscriptionRequest,
 };
 use voxa_speech_protocol::{
     AudioFormat, Command, Event, Handshake, LanguageHint, ModelSpec, ProtocolError, RequestId,
@@ -100,12 +104,25 @@ struct ActiveAudio {
     next_preview: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IdleUnload {
+    timeout: Duration,
+    idle_for: Duration,
+}
+
+enum ReaderMessage {
+    Frame(Input),
+    Closed(Result<(), WorkerError>),
+}
+
 /// One worker connection. The engine lives for the life of the worker process.
 pub struct Worker<E: SpeechEngine> {
     engine: E,
     model: ModelState,
     active: Option<(RequestId, ActiveAudio)>,
     finished: HashSet<RequestId>,
+    idle_minute: Duration,
+    idle_unload: Option<IdleUnload>,
 }
 
 impl<E: SpeechEngine> Worker<E> {
@@ -115,7 +132,16 @@ impl<E: SpeechEngine> Worker<E> {
             model: ModelState::Unloaded,
             active: None,
             finished: HashSet::new(),
+            idle_minute: Duration::from_secs(60),
+            idle_unload: None,
         }
+    }
+
+    /// Override one protocol minute for deterministic embedded tests. The
+    /// standalone worker keeps the production 60-second minute.
+    pub fn with_idle_minute(mut self, minute: Duration) -> Self {
+        self.idle_minute = minute;
+        self
     }
 
     /// Current model lifecycle state. Loading and Failed are terminal only
@@ -123,6 +149,13 @@ impl<E: SpeechEngine> Worker<E> {
     /// callers can inspect the settled state directly as well.
     pub const fn model_state(&self) -> &ModelState {
         &self.model
+    }
+
+    /// Active native compute backend for the resident model, if the engine
+    /// exposes one. `None` while unloaded, after a failed load, or for the
+    /// deterministic mock engine.
+    pub fn active_backend(&self) -> Option<ComputeBackend> {
+        self.engine.active_backend()
     }
 
     /// Convenience entry point for one complete recording on an already
@@ -196,6 +229,10 @@ impl<E: SpeechEngine> Worker<E> {
     /// Serve one connection until the parent closes stdin or sends a malformed
     /// frame. A clean EOF between frames returns `Ok(())` so the process exits
     /// without leaving work behind.
+    ///
+    /// This blocking reader cannot fire an idle-unload timer while no frame is
+    /// arriving. The standalone process uses [`Worker::serve_owned`], which
+    /// reads frames on a dedicated thread and wakes for configured idle timers.
     pub fn serve(
         &mut self,
         input: &mut impl io::Read,
@@ -208,6 +245,88 @@ impl<E: SpeechEngine> Worker<E> {
             self.engine.cancel();
         }
         result
+    }
+
+    /// Serve an owned reader while waking for configured idle-unload timers.
+    /// A dedicated reader thread feeds one bounded frame queue so model
+    /// unloading stays on the worker thread and never races active inference.
+    pub fn serve_owned(
+        &mut self,
+        mut input: impl io::Read + Send + 'static,
+        output: &mut impl io::Write,
+    ) -> Result<(), WorkerError> {
+        let mut handshake = Handshake::new();
+        let Some(hello) = read_client_hello(&mut input)? else {
+            return Ok(());
+        };
+        let reply = handshake
+            .accept_client_hello(hello)
+            .map_err(WorkerError::Protocol)?;
+        write_worker_hello(output, &reply)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        std::thread::Builder::new()
+            .name("speech-input".into())
+            .spawn(move || {
+                loop {
+                    let message = match read_input(&mut input) {
+                        Ok(Some(frame)) => ReaderMessage::Frame(frame),
+                        Ok(None) => {
+                            let _ = tx.send(ReaderMessage::Closed(Ok(())));
+                            break;
+                        }
+                        Err(error) => {
+                            let _ = tx.send(ReaderMessage::Closed(Err(error.into())));
+                            break;
+                        }
+                    };
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let result = self.serve_owned_connection(rx, output);
+        if self.active.take().is_some() {
+            self.engine.cancel();
+        }
+        result
+    }
+
+    fn serve_owned_connection(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<ReaderMessage>,
+        output: &mut impl io::Write,
+    ) -> Result<(), WorkerError> {
+        let mut last_tick = Instant::now();
+        loop {
+            let wait = self.next_idle_wait();
+            let message = match wait {
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(message) => Some(message),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                },
+                None => match rx.recv() {
+                    Ok(message) => Some(message),
+                    Err(_) => return Ok(()),
+                },
+            };
+            let elapsed = last_tick.elapsed();
+            last_tick = Instant::now();
+            self.advance_idle(elapsed, output)?;
+            let Some(message) = message else {
+                continue;
+            };
+            match message {
+                ReaderMessage::Frame(frame) => {
+                    self.handle(frame, output)?;
+                    // Activity resets idle time; never count handling time
+                    // (such as a blocking decode) as idle time.
+                    last_tick = Instant::now();
+                }
+                ReaderMessage::Closed(Ok(())) => return Ok(()),
+                ReaderMessage::Closed(Err(error)) => return Err(error),
+            }
+        }
     }
 
     fn serve_connection(
@@ -229,6 +348,57 @@ impl<E: SpeechEngine> Worker<E> {
         Ok(())
     }
 
+    fn reset_idle(&mut self) {
+        if let Some(idle) = &mut self.idle_unload {
+            idle.idle_for = Duration::ZERO;
+        }
+    }
+
+    fn next_idle_wait(&self) -> Option<Duration> {
+        let idle = self.idle_unload.as_ref()?;
+        if self.active.is_some() || !self.model.is_ready() {
+            return None;
+        }
+        Some(idle.timeout.saturating_sub(idle.idle_for))
+    }
+
+    fn advance_idle(&mut self, elapsed: Duration, output: &mut impl io::Write) -> io::Result<()> {
+        if self.active.is_some() || !self.model.is_ready() {
+            return Ok(());
+        }
+        let Some(idle) = self.idle_unload.as_mut() else {
+            return Ok(());
+        };
+        idle.idle_for = idle.idle_for.saturating_add(elapsed);
+        if idle.idle_for < idle.timeout {
+            return Ok(());
+        }
+        let model = self
+            .model
+            .model()
+            .cloned()
+            .unwrap_or(ModelSpec::ParakeetUnifiedEnglish);
+        self.idle_unload = None;
+        match self.engine.unload_model() {
+            Ok(()) => {
+                self.model = ModelState::Unloaded;
+                write_event(
+                    output,
+                    &Event::ModelUnloaded {
+                        request_id: RequestId::IDLE_UNLOAD,
+                    },
+                )
+            }
+            Err(_) => {
+                // An engine that refuses an idle unload still owns the model;
+                // never claim it was released. No client request can be failed
+                // for an unsolicited timer, so the next operation gets NotReady.
+                self.model = ModelState::Failed(model);
+                Ok(())
+            }
+        }
+    }
+
     fn handle(&mut self, frame: Input, output: &mut impl io::Write) -> Result<(), WorkerError> {
         match frame {
             Input::Command(command) => self.command(command, output),
@@ -244,8 +414,10 @@ impl<E: SpeechEngine> Worker<E> {
     fn command(&mut self, command: Command, output: &mut impl io::Write) -> io::Result<()> {
         match command {
             Command::LoadModel {
-                request_id, model, ..
-            } => self.load_model(request_id, model, output),
+                request_id,
+                model,
+                unload_after_minutes,
+            } => self.load_model(request_id, model, unload_after_minutes, output),
             Command::UnloadModel { request_id } => self.unload_model(request_id, output),
             Command::BeginAudio {
                 request_id,
@@ -296,6 +468,7 @@ impl<E: SpeechEngine> Worker<E> {
         {
             self.engine.cancel();
             self.active = None;
+            self.reset_idle();
         }
         self.finished.insert(request_id);
         write_event(output, &Event::Error { request_id, error })
@@ -305,6 +478,7 @@ impl<E: SpeechEngine> Worker<E> {
         &mut self,
         request_id: RequestId,
         model: ModelSpec,
+        unload_after_minutes: Option<u16>,
         output: &mut impl io::Write,
     ) -> io::Result<()> {
         if self.is_busy_id(request_id) {
@@ -313,6 +487,7 @@ impl<E: SpeechEngine> Worker<E> {
         if self.active.is_some() {
             return self.terminal(request_id, TerminalError::NotReady, output);
         }
+        self.idle_unload = None;
         self.model = ModelState::Loading(model.clone());
         write_event(
             output,
@@ -332,6 +507,7 @@ impl<E: SpeechEngine> Worker<E> {
                     // A model that reports an incompatible native format must
                     // never be left resident or reported as ready.
                     let _ = self.engine.unload_model();
+                    self.idle_unload = None;
                     self.model = ModelState::Failed(model.clone());
                     return self.terminal(
                         request_id,
@@ -339,6 +515,10 @@ impl<E: SpeechEngine> Worker<E> {
                         output,
                     );
                 }
+                self.idle_unload = unload_after_minutes.map(|minutes| IdleUnload {
+                    timeout: self.idle_minute.saturating_mul(u32::from(minutes)),
+                    idle_for: Duration::ZERO,
+                });
                 self.model = ModelState::Ready(model.clone());
                 self.finished.insert(request_id);
                 write_event(
@@ -357,6 +537,7 @@ impl<E: SpeechEngine> Worker<E> {
                 if matches!(self.engine.lifecycle(), EngineLifecycle::Ready(_)) {
                     let _ = self.engine.unload_model();
                 }
+                self.idle_unload = None;
                 self.model = ModelState::Failed(model.clone());
                 self.terminal(request_id, engine_error(error, &model), output)
             }
@@ -383,6 +564,7 @@ impl<E: SpeechEngine> Worker<E> {
             .unwrap_or(ModelSpec::ParakeetUnifiedEnglish);
         match self.engine.unload_model() {
             Ok(()) => {
+                self.idle_unload = None;
                 self.model = ModelState::Unloaded;
                 self.finished.insert(request_id);
                 write_event(output, &Event::ModelUnloaded { request_id })
@@ -427,6 +609,7 @@ impl<E: SpeechEngine> Worker<E> {
             .with_language(engine_language(&options.language));
         match self.engine.begin_transcription(request) {
             Ok(()) => {
+                self.reset_idle();
                 self.active = Some((
                     request_id,
                     ActiveAudio {
@@ -472,6 +655,7 @@ impl<E: SpeechEngine> Worker<E> {
             let expected = active.next_sequence;
             self.engine.cancel();
             self.active = None;
+            self.reset_idle();
             return self.terminal(
                 request_id,
                 TerminalError::SequenceOutOfOrder {
@@ -484,6 +668,7 @@ impl<E: SpeechEngine> Worker<E> {
         if samples.is_empty() || samples.len() > voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize {
             self.engine.cancel();
             self.active = None;
+            self.reset_idle();
             return self.terminal(request_id, TerminalError::InvalidAudioChunk, output);
         }
         let model = active.model.clone();
@@ -515,6 +700,7 @@ impl<E: SpeechEngine> Worker<E> {
             Err(error) => {
                 self.engine.cancel();
                 self.active = None;
+                self.reset_idle();
                 self.terminal(request_id, engine_error(error, &model), output)
             }
         }
@@ -565,9 +751,11 @@ impl<E: SpeechEngine> Worker<E> {
                     received: last_sequence,
                 }
             };
+            self.reset_idle();
             self.terminal(request_id, error, output)?;
             return Ok(None);
         }
+        self.reset_idle();
         Ok(Some(active))
     }
 
@@ -578,6 +766,7 @@ impl<E: SpeechEngine> Worker<E> {
         result: Result<voxa_speech_engine::Transcription, EngineError>,
         output: &mut impl io::Write,
     ) -> io::Result<()> {
+        self.reset_idle();
         match result {
             Ok(transcription) => {
                 self.finished.insert(request_id);
@@ -609,6 +798,7 @@ impl<E: SpeechEngine> Worker<E> {
         {
             self.engine.cancel();
             self.active = None;
+            self.reset_idle();
             self.finished.insert(request_id);
             return write_event(output, &Event::Cancelled { request_id });
         }
@@ -658,32 +848,91 @@ fn engine_error(error: EngineError, model: &ModelSpec) -> TerminalError {
 }
 
 /// Standalone worker CLI usage shown for unsupported invocations.
-pub const USAGE: &str = if cfg!(feature = "whisper") {
-    "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH]]"
+pub const USAGE: &str = if cfg!(all(feature = "parakeet", feature = "whisper")) {
+    "usage: voxa-speech [--version] [--engine whisper|parakeet [--model-dir PATH] [--backend auto|cpu]]"
+} else if cfg!(feature = "parakeet") {
+    "usage: voxa-speech [--version] [--engine parakeet [--model-dir PATH] [--backend auto|cpu]]"
+} else if cfg!(feature = "whisper") {
+    "usage: voxa-speech [--version] [--engine whisper [--model-dir PATH] [--backend auto|cpu]]"
 } else {
     "usage: voxa-speech [--version]"
 };
 
-/// Run the default worker connection loop over the process pipes.
+/// Run the default worker connection loop over a borrowed reader.
 pub fn serve(input: &mut impl io::Read, output: &mut impl io::Write) -> Result<(), WorkerError> {
     Worker::new(DefaultEngine::new()).serve(input, output)
 }
 
-/// Local models directory used by the real Whisper engine when `--model-dir`
-/// is not supplied. Reads `VOXA_MODEL_DIR`; returns `None` when it is unset
-/// or empty, in which case built-in models fail as unavailable but explicit
-/// local `CustomGguf` paths still work.
-#[cfg(feature = "whisper")]
+/// Run the default worker connection loop with idle-timer wakeups on an owned
+/// input reader, as used by the standalone process over stdin.
+pub fn serve_owned(
+    input: impl io::Read + Send + 'static,
+    output: &mut impl io::Write,
+) -> Result<(), WorkerError> {
+    Worker::new(DefaultEngine::new()).serve_owned(input, output)
+}
+
+/// Local models directory used by a real native engine when `--model-dir` is
+/// not supplied. Reads `VOXA_MODEL_DIR`; returns `None` when it is unset or
+/// empty, in which case built-in models fail as unavailable but explicit local
+/// `CustomGguf` paths still work.
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
 pub fn default_models_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("VOXA_MODEL_DIR")
         .filter(|dir| !dir.is_empty())
         .map(std::path::PathBuf::from)
 }
 
+/// Serve local Parakeet streaming inference over one worker connection.
+#[cfg(feature = "parakeet")]
+pub fn serve_parakeet(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+) -> Result<(), WorkerError> {
+    serve_parakeet_with_preference(input, output, models_dir, Default::default())
+}
+
+/// Serve local Parakeet streaming inference with an explicit backend policy.
+#[cfg(feature = "parakeet")]
+pub fn serve_parakeet_with_preference(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+    preference: voxa_speech_engine::BackendPreference,
+) -> Result<(), WorkerError> {
+    use voxa_speech_engine::ParakeetEngine;
+    let dir = models_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(default_models_dir)
+        .unwrap_or_default();
+    Worker::new(ParakeetEngine::new(dir).with_backend_preference(preference)).serve(input, output)
+}
+
+/// Serve local Parakeet streaming inference with idle-timer wakeups on an owned
+/// input reader, as used by the standalone process over stdin.
+#[cfg(feature = "parakeet")]
+pub fn serve_parakeet_owned_with_preference(
+    input: impl io::Read + Send + 'static,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+    preference: voxa_speech_engine::BackendPreference,
+) -> Result<(), WorkerError> {
+    use voxa_speech_engine::ParakeetEngine;
+    let dir = models_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(default_models_dir)
+        .unwrap_or_default();
+    Worker::new(ParakeetEngine::new(dir).with_backend_preference(preference))
+        .serve_owned(input, output)
+}
+
 #[cfg(feature = "whisper")]
 mod whisper;
 #[cfg(feature = "whisper")]
-pub use whisper::serve_whisper;
+pub use whisper::{
+    serve_whisper, serve_whisper_with_preference, serve_whisper_with_preference_and_idle_minute,
+};
 
 /// Build the `worker_shutdown` event used when a supervisor asks the worker to
 /// stop after draining. Kept here so tests and future shutdown paths agree.

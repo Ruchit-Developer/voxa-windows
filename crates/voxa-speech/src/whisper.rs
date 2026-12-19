@@ -1,7 +1,7 @@
 //! Keep a single protocol writer responsive while the native decoder runs.
 use super::*;
 use std::{sync::mpsc, thread};
-use voxa_speech_engine::{CancelToken, WhisperEngine};
+use voxa_speech_engine::{BackendPreference, CancelToken, WhisperEngine};
 
 enum Message {
     Frame(Input),
@@ -12,9 +12,37 @@ enum Message {
 /// Serve local Whisper models. The process owns the blocking pipe reader so
 /// a failed output write can terminate the worker even if stdin stays open.
 pub fn serve_whisper(
+    input: impl io::Read + Send + 'static,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+) -> Result<(), WorkerError> {
+    serve_whisper_with_preference(input, output, models_dir, BackendPreference::Auto)
+}
+
+/// Serve local Whisper models with an explicit backend policy.
+pub fn serve_whisper_with_preference(
+    input: impl io::Read + Send + 'static,
+    output: &mut impl io::Write,
+    models_dir: Option<&std::path::Path>,
+    preference: BackendPreference,
+) -> Result<(), WorkerError> {
+    serve_whisper_with_preference_and_idle_minute(
+        input,
+        output,
+        models_dir,
+        preference,
+        Duration::from_secs(60),
+    )
+}
+
+/// Serve local Whisper models with an explicit backend policy and protocol
+/// minute duration, used for deterministic idle-timer coverage.
+pub fn serve_whisper_with_preference_and_idle_minute(
     mut input: impl io::Read + Send + 'static,
     output: &mut impl io::Write,
     models_dir: Option<&std::path::Path>,
+    preference: BackendPreference,
+    idle_minute: Duration,
 ) -> Result<(), WorkerError> {
     let Some(hello) = read_client_hello(&mut input)? else {
         return Ok(());
@@ -25,7 +53,8 @@ pub fn serve_whisper(
         .map(std::path::Path::to_path_buf)
         .or_else(default_models_dir)
         .unwrap_or_default();
-    let mut worker = Worker::new(WhisperEngine::new(dir));
+    let mut worker = Worker::new(WhisperEngine::new(dir).with_backend_preference(preference))
+        .with_idle_minute(idle_minute);
 
     // PCM and completion notifications share one bounded FIFO. A cancel read
     // before completion wins even if the decoder has already returned.
@@ -47,8 +76,27 @@ pub fn serve_whisper(
             }
         })?;
 
+    let mut last_tick = Instant::now();
     loop {
-        let (id, active) = match rx.recv().unwrap() {
+        let wait = worker.next_idle_wait();
+        let message = match wait {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+            None => match rx.recv() {
+                Ok(message) => Some(message),
+                Err(_) => return Ok(()),
+            },
+        };
+        let elapsed = last_tick.elapsed();
+        last_tick = Instant::now();
+        worker.advance_idle(elapsed, output)?;
+        let Some(message) = message else {
+            continue;
+        };
+        let (id, active) = match message {
             Message::Closed(result) => return result.map_err(Into::into),
             Message::Frame(Input::Command(Command::EndAudio {
                 request_id,
@@ -56,12 +104,14 @@ pub fn serve_whisper(
             })) => {
                 let Some(active) = worker.take_for_decode(request_id, last_sequence, output)?
                 else {
+                    last_tick = Instant::now();
                     continue;
                 };
                 (request_id, active)
             }
             Message::Frame(frame) => {
                 worker.handle(frame, output)?;
+                last_tick = Instant::now();
                 continue;
             }
             Message::Decoded(_) => unreachable!("only one decode may run"),
@@ -115,10 +165,12 @@ pub fn serve_whisper(
         }
         if token.is_cancelled() {
             worker.finished.insert(id);
+            worker.reset_idle();
             write_event(output, &Event::Cancelled { request_id: id })?;
         } else {
             worker.complete(id, active, result, output)?;
         }
+        last_tick = Instant::now();
     }
 }
 

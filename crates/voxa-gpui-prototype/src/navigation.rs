@@ -1,8 +1,14 @@
-use crate::bridge::{
-    AppBridge, BridgeSubscription, CancelRecording, DispatchError, LoadSelectedModel, SelectModel,
-    SetIdleUnloadMinutes, SetLiveTranscription, SnapshotUpdate, StartRecording, StopRecording,
+use crate::{
+    bridge::{
+        AppBridge, BridgeSubscription, CancelRecording, DispatchError, LoadSelectedModel,
+        SelectModel, SetIdleUnloadMinutes, SetLiveTranscription, SnapshotUpdate, StartRecording,
+        StopRecording,
+    },
+    theme::{StyledText, Theme, ThemeAppearance},
 };
-use gpui::{App, Context, FocusHandle, KeyBinding, Window, actions, div, prelude::*, px, rgb};
+use gpui::{
+    App, Context, FocusHandle, KeyBinding, Subscription, Window, actions, div, prelude::*, px,
+};
 use voxa_core::{
     AppCommand, AppError, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
 };
@@ -68,6 +74,8 @@ pub struct Dashboard {
     snapshot: Option<UiSnapshot>,
     connection: Connection,
     dispatch_error: Option<DispatchError>,
+    theme: Theme,
+    _appearance_subscription: Subscription,
     _subscription: Option<BridgeSubscription>,
 }
 
@@ -88,6 +96,14 @@ impl Dashboard {
             Page { last_focus, fields }
         });
         pages[0].last_focus.focus(window);
+        let appearance_subscription =
+            cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
+                let appearance = ThemeAppearance::from(window.appearance());
+                if this.theme.appearance != appearance {
+                    this.theme = Theme::from_appearance(appearance);
+                    cx.notify();
+                }
+            });
         let subscription = bridge.subscribe(cx, |this: &mut Self, update, _cx| match update {
             SnapshotUpdate::Snapshot(snapshot) => {
                 this.snapshot = Some(snapshot);
@@ -104,7 +120,23 @@ impl Dashboard {
             snapshot: None,
             connection: Connection::Connecting,
             dispatch_error: None,
+            theme: Theme::for_window(window),
+            _appearance_subscription: appearance_subscription,
             _subscription: Some(subscription),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_appearance(&mut self, appearance: ThemeAppearance, cx: &mut Context<Self>) {
+        let theme = Theme::from_appearance(appearance);
+        if self.theme != theme {
+            self.theme = theme;
+            cx.notify();
         }
     }
 
@@ -183,21 +215,24 @@ fn dispatch_error_label(error: DispatchError) -> &'static str {
 
 fn action_button(
     label: &'static str,
+    theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hover = theme.palette.surface_hover;
     div()
         .id(label)
         .debug_selector(move || label.to_owned())
         .flex()
         .items_center()
-        .rounded_md()
+        .rounded(px(theme.radii.control))
         .border_1()
-        .border_color(rgb(0x425661))
-        .px_2()
-        .py_1()
-        .text_sm()
+        .border_color(theme.palette.border)
+        .px(px(theme.spacing.sm))
+        .py(px(theme.spacing.xs))
+        .text_token(theme.typography.label)
+        .text_color(theme.palette.text_primary)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x27414b)))
+        .hover(move |style| style.bg(hover))
         .child(label)
         .on_click(on_click)
 }
@@ -205,31 +240,49 @@ fn action_button(
 impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
+        let theme = self.theme;
         let page = &self.pages[active];
         let sidebar = div()
+            .id("voxa-sidebar")
+            .debug_selector(|| "voxa-sidebar".to_owned())
             .flex()
             .flex_col()
-            .w(px(195.))
-            .p_3()
-            .bg(rgb(0x10202a))
-            .child(div().px_3().py_2().text_xl().child("Voxa"))
+            .w(px(theme.layout.sidebar_width))
+            .p(px(theme.spacing.md))
+            .bg(theme.palette.sidebar)
+            .child(
+                div()
+                    .px(px(theme.spacing.md))
+                    .py(px(theme.spacing.sm))
+                    .text_token(theme.typography.heading)
+                    .text_color(theme.palette.text_primary)
+                    .child("Voxa"),
+            )
             .children(SECTIONS.iter().enumerate().map(|(i, &(title, key, _))| {
+                let hover = theme.palette.sidebar_hover;
                 div()
                     .id(title)
                     .debug_selector(|| title.to_owned())
                     .flex()
                     .justify_between()
                     .items_center()
-                    .rounded_md()
-                    .px_3()
-                    .h(px(35.))
+                    .rounded(px(theme.radii.control))
+                    .px(px(theme.spacing.md))
+                    .h(px(theme.layout.sidebar_item_height))
+                    .text_token(theme.typography.label)
+                    .text_color(theme.palette.text_primary)
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x27414b)))
+                    .hover(move |style| style.bg(hover))
                     .when(i == self.active, |row| {
-                        row.bg(rgb(0x265653)).text_color(rgb(0x95f2dc))
+                        row.bg(theme.palette.sidebar_selected)
+                            .text_color(theme.palette.text_accent)
                     })
                     .child(title)
-                    .child(div().text_sm().child(format!("⌘{}", key.to_uppercase())))
+                    .child(
+                        div()
+                            .text_token(theme.typography.caption)
+                            .child(format!("⌘{}", key.to_uppercase())),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
             }));
         let active_session = self
@@ -269,41 +322,51 @@ impl Render for Dashboard {
             .debug_selector(|| "core-status".to_owned())
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_md()
+            .gap(px(theme.spacing.sm))
+            .p(px(theme.spacing.md))
+            .rounded(px(theme.radii.panel))
             .border_1()
-            .border_color(rgb(0x425661))
-            .child(div().text_sm().text_color(rgb(0xafd0cd)).child(status))
+            .border_color(theme.palette.border)
+            .bg(theme.palette.surface)
+            .child(
+                div()
+                    .text_token(theme.typography.small)
+                    .text_color(theme.palette.text_secondary)
+                    .child(status),
+            )
             .when_some(app_error, |panel, error| {
                 panel.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(0xf0a6a6))
+                        .text_token(theme.typography.small)
+                        .text_color(theme.palette.danger)
                         .child(app_error_label(error)),
                 )
             })
             .when_some(dispatch_error, |panel, error| {
                 panel.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(0xf0a6a6))
+                        .text_token(theme.typography.small)
+                        .text_color(theme.palette.danger)
                         .child(dispatch_error_label(error)),
                 )
             })
             .child(
                 div()
+                    .id("voxa-actions")
+                    .debug_selector(|| "voxa-actions".to_owned())
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(theme.spacing.sm))
                     .child(action_button(
-                        "Start recording",
+                        "Start",
+                        theme,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::StartRecording, cx);
                         }),
                     ))
                     .child(action_button(
-                        "Stop recording",
+                        "Stop",
+                        theme,
                         cx.listener(move |this, _, _, cx| {
                             if let Some(session) = active_session {
                                 this.dispatch(AppCommand::StopRecording(session), cx);
@@ -311,7 +374,8 @@ impl Render for Dashboard {
                         }),
                     ))
                     .child(action_button(
-                        "Cancel recording",
+                        "Cancel",
+                        theme,
                         cx.listener(move |this, _, _, cx| {
                             if let Some(session) = active_session {
                                 this.dispatch(AppCommand::CancelRecording(session), cx);
@@ -319,7 +383,8 @@ impl Render for Dashboard {
                         }),
                     ))
                     .child(action_button(
-                        "Toggle live transcription",
+                        "Live transcription",
+                        theme,
                         cx.listener(move |this, _, _, cx| {
                             this.dispatch(
                                 AppCommand::SetLiveTranscription(!live_transcription),
@@ -328,38 +393,54 @@ impl Render for Dashboard {
                         }),
                     ))
                     .child(action_button(
-                        "Select Whisper base",
+                        "Whisper base",
+                        theme,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::SelectModel(ModelSelection::WhisperBase), cx);
                         }),
                     ))
                     .child(action_button(
-                        "Load selected model",
+                        "Load model",
+                        theme,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::LoadSelectedModel, cx);
                         }),
                     ))
                     .child(action_button(
-                        "Unload after 5 min",
+                        "Unload 5 min",
+                        theme,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::SetIdleUnloadMinutes(Some(5)), cx);
                         }),
                     )),
             );
         let content = div()
+            .id("voxa-content")
+            .debug_selector(|| "voxa-content".to_owned())
             .flex()
             .flex_col()
             .flex_1()
-            .p_6()
-            .gap_3()
+            .min_w(px(0.))
+            .p(px(theme.spacing.xl))
+            .gap(px(theme.spacing.md))
             .when(page.fields.is_empty(), |panel| {
                 panel.track_focus(&page.last_focus)
             })
-            .child(div().text_3xl().child(SECTIONS[self.active].0))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(0xafd0cd))
+                    .id("voxa-section-title")
+                    .debug_selector(|| "voxa-section-title".to_owned())
+                    .text_token(theme.typography.display)
+                    .text_color(theme.palette.text_primary)
+                    .child(SECTIONS[self.active].0),
+            )
+            .child(
+                div()
+                    .id("voxa-page-note")
+                    .debug_selector(|| "voxa-page-note".to_owned())
+                    .text_token(theme.typography.small)
+                    .text_color(theme.palette.text_secondary)
+                    .whitespace_normal()
                     .child(if page.fields.is_empty() {
                         "Navigation preview • Try Settings or Recording to edit a draft."
                     } else {
@@ -367,18 +448,22 @@ impl Render for Dashboard {
                     }),
             )
             .children(page.fields.iter().enumerate().map(|(i, field)| {
+                let focus = theme.palette.border_focus;
                 div()
                     .id(field.label)
                     .debug_selector(|| field.label.to_owned())
                     .track_focus(&field.focus)
                     .flex()
                     .justify_between()
+                    .items_center()
                     .cursor_pointer()
-                    .p_3()
-                    .rounded_md()
+                    .p(px(theme.spacing.md))
+                    .rounded(px(theme.radii.control))
                     .border_1()
-                    .border_color(rgb(0x425661))
-                    .focus(|style| style.border_color(rgb(0x87e2ce)))
+                    .border_color(theme.palette.border)
+                    .text_token(theme.typography.label)
+                    .text_color(theme.palette.text_primary)
+                    .focus(move |style| style.border_color(focus))
                     .child(field.label)
                     .child(if field.checked { "On" } else { "Off" })
                     // GPUI synthesizes a keyboard click on release, even if focus
@@ -400,10 +485,12 @@ impl Render for Dashboard {
             }))
             .child(core_panel);
         div()
+            .id("voxa-dashboard")
+            .debug_selector(|| "voxa-dashboard".to_owned())
             .size_full()
             .flex()
-            .bg(rgb(0x15212c))
-            .text_color(rgb(0xf5fafb))
+            .bg(theme.palette.canvas)
+            .text_color(theme.palette.text_primary)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &NextField, window, _| window.focus_next())
             .on_action(|_: &PreviousField, window, _| window.focus_prev())
@@ -442,7 +529,130 @@ impl Render for Dashboard {
 mod tests {
     use super::*;
     use crate::bridge::AppOwner;
-    use gpui::TestAppContext;
+    use gpui::{
+        Bounds, Point, Size, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+    };
+
+    fn open_dashboard_at(
+        cx: &mut TestAppContext,
+        width: f32,
+        height: f32,
+    ) -> (AppOwner, gpui::Entity<Dashboard>, VisualTestContext) {
+        let (owner, bridge) = AppOwner::create();
+        let bounds = Bounds::new(Point::default(), Size::new(px(width), px(height)));
+        let handle = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| Dashboard::new(bridge, window, cx)),
+                )
+            })
+            .expect("dashboard window opens");
+        let view = handle.root(cx).expect("dashboard root view");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (owner, view, visual)
+    }
+
+    fn assert_inside(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>, label: &str) {
+        assert!(
+            inner.origin.x >= outer.origin.x
+                && inner.origin.y >= outer.origin.y
+                && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+                && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height,
+            "{label} {inner:?} is clipped by {outer:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn representative_views_fit_minimum_and_default_windows_in_both_appearances(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            // Exercise a representative settings page with focusable rows as
+            // well as the default Home content.
+            visual.simulate_keystrokes("cmd-8");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|_, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                });
+                visual.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                let window_bounds = visual.update(|window, _| window.bounds());
+                assert_eq!(f32::from(window_bounds.size.width), width);
+                assert_eq!(f32::from(window_bounds.size.height), height);
+
+                let root = visual
+                    .debug_bounds("voxa-dashboard")
+                    .expect("dashboard root");
+                let sidebar = visual.debug_bounds("voxa-sidebar").expect("sidebar");
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let title = visual
+                    .debug_bounds("voxa-section-title")
+                    .expect("section title");
+                let note = visual.debug_bounds("voxa-page-note").expect("page note");
+                let panel = visual.debug_bounds("core-status").expect("core panel");
+                let actions = visual.debug_bounds("voxa-actions").expect("actions");
+                let mute = visual
+                    .debug_bounds("Mute playback")
+                    .expect("recording toggle");
+                let reduce = visual
+                    .debug_bounds("Reduce volume")
+                    .expect("recording toggle");
+                assert_inside(root, window_bounds, "dashboard");
+                assert_inside(sidebar, root, "sidebar");
+                assert_inside(content, root, "content");
+                assert_inside(title, content, "section title");
+                assert_inside(note, content, "page note");
+                assert_inside(panel, content, "core panel");
+                assert_inside(actions, panel, "actions");
+                assert_inside(mute, content, "field row");
+                assert_inside(reduce, content, "field row");
+                assert!(
+                    sidebar.origin.x + sidebar.size.width <= content.origin.x,
+                    "sidebar overlaps content in {appearance:?}"
+                );
+                for label in [
+                    "Start",
+                    "Stop",
+                    "Cancel",
+                    "Live transcription",
+                    "Whisper base",
+                    "Load model",
+                    "Unload 5 min",
+                ] {
+                    let bounds = visual.debug_bounds(label).expect("action button");
+                    assert_inside(bounds, panel, label);
+                }
+                let theme = visual.update(|_, cx| *view.read(cx).theme());
+                assert_eq!(theme.appearance, appearance);
+                assert!(
+                    f32::from(title.size.height) >= theme.typography.display.line_height,
+                    "section title height clips line box"
+                );
+                assert!(
+                    f32::from(note.size.height) >= theme.typography.small.line_height,
+                    "page note height clips line box"
+                );
+                assert!(
+                    f32::from(mute.size.height)
+                        >= theme.typography.label.line_height + 2.0 * theme.spacing.md - 1.0,
+                    "field row is shorter than its padding and line height"
+                );
+            }
+            drop(owner);
+        }
+    }
 
     #[gpui::test]
     fn view_shortcuts_match_the_native_dashboard(cx: &mut TestAppContext) {

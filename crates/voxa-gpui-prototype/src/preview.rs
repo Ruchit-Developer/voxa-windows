@@ -10,17 +10,32 @@
 // the host wiring lands.
 #![allow(dead_code)]
 
-use gpui::{Context, Render, Task, Window, div, prelude::*, rgb};
+use crate::theme::{StyledText, Theme, ThemeAppearance};
+use gpui::{Context, Render, Subscription, Task, Window, div, prelude::*, px};
 use voxa_core::{Preview, PreviewSubscription};
 
 /// Displays the latest provisional preview text, if any.
 pub struct PreviewView {
     preview: Preview,
+    theme: Theme,
+    _appearance_subscription: Subscription,
     _subscription_task: Task<()>,
 }
 
 impl PreviewView {
-    pub fn new(mut subscription: PreviewSubscription, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mut subscription: PreviewSubscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let appearance_subscription =
+            cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
+                let appearance = ThemeAppearance::from(window.appearance());
+                if this.theme.appearance != appearance {
+                    this.theme = Theme::from_appearance(appearance);
+                    cx.notify();
+                }
+            });
         let subscription_task = cx.spawn(async move |this, cx| {
             while let Some(preview) = subscription.changed().await {
                 if this
@@ -38,6 +53,8 @@ impl PreviewView {
         });
         Self {
             preview: Preview::Empty,
+            theme: Theme::for_window(window),
+            _appearance_subscription: appearance_subscription,
             _subscription_task: subscription_task,
         }
     }
@@ -55,6 +72,7 @@ impl PreviewView {
 
 impl Render for PreviewView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let text = self.preview().text().map(str::to_owned);
         div()
             .id("voxa-preview")
@@ -62,9 +80,10 @@ impl Render for PreviewView {
             .when_some(text, |container, text| {
                 container.child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .text_color(rgb(0xf5fafb))
+                        .px(px(theme.spacing.sm))
+                        .py(px(theme.spacing.xs))
+                        .text_token(theme.typography.small)
+                        .text_color(theme.palette.overlay_text)
                         .debug_selector(|| "voxa-preview-text".to_owned())
                         .child(text),
                 )
@@ -154,7 +173,8 @@ mod tests {
         let mut harness = Harness::new(true);
         let session = harness.start();
         let subscription = harness.workflow.subscribe_preview();
-        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PreviewView::new(subscription, window, cx));
         assert_eq!(view_text(&view, cx), None);
 
         assert_eq!(
@@ -188,7 +208,8 @@ mod tests {
         let mut harness = Harness::new(true);
         let session = harness.start();
         let subscription = harness.workflow.subscribe_preview();
-        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PreviewView::new(subscription, window, cx));
 
         assert_eq!(
             harness.preview(session, 1, "one"),
@@ -223,7 +244,8 @@ mod tests {
         let mut harness = Harness::new(true);
         let session = harness.start();
         let subscription = harness.workflow.subscribe_preview();
-        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PreviewView::new(subscription, window, cx));
 
         assert_eq!(
             harness.preview(session, 1, "about to cancel"),
@@ -276,7 +298,8 @@ mod tests {
         let mut harness = Harness::new(true);
         let session = harness.start();
         let subscription = harness.workflow.subscribe_preview();
-        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PreviewView::new(subscription, window, cx));
 
         let TranscriptOutcome::Deliver(pending) = harness.finalize(session, "batch final") else {
             panic!("expected delivery");
@@ -293,7 +316,8 @@ mod tests {
         let mut harness = Harness::new(true);
         let session = harness.start();
         let subscription = harness.workflow.subscribe_preview();
-        let (view, cx) = cx.add_window_view(|_, cx| PreviewView::new(subscription, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PreviewView::new(subscription, window, cx));
 
         assert_eq!(
             harness.preview(session, 1, "private preview"),

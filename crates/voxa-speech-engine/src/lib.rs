@@ -21,13 +21,77 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
+mod native;
+#[cfg(feature = "parakeet")]
+mod parakeet;
 #[cfg(feature = "whisper")]
 mod whisper;
 
-#[cfg(feature = "whisper")]
+#[cfg(feature = "parakeet")]
+pub use parakeet::{PARAKEET_FILE, ParakeetEngine};
+#[cfg(any(feature = "parakeet", feature = "whisper"))]
 pub use transcribe_cpp::CancelToken;
 #[cfg(feature = "whisper")]
 pub use whisper::{WHISPER_BASE_FILE, WHISPER_SMALL_FILE, WhisperEngine};
+
+/// Compute backend that is actually executing a resident model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComputeBackend {
+    /// Portable CPU inference.
+    Cpu,
+    /// Apple Metal GPU acceleration.
+    Metal,
+    /// A future or unrecognized backend reported by the native library.
+    Other,
+}
+
+impl ComputeBackend {
+    /// Resolve the native library's backend name without exposing free-form
+    /// native error strings.
+    #[cfg(any(feature = "parakeet", feature = "whisper"))]
+    pub(crate) fn from_native(name: &str) -> Self {
+        let normalized = name.trim().to_ascii_lowercase();
+        if normalized == "cpu" || normalized.contains("cpu") {
+            Self::Cpu
+        } else if normalized == "metal" || normalized.starts_with("mtl") {
+            // ggml names Metal backends after their device (for example MTL0).
+            Self::Metal
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Resolve a registered device's vendor kind.
+    #[cfg(any(feature = "parakeet", feature = "whisper"))]
+    pub(crate) fn from_device_kind(kind: &str) -> Self {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Self::Cpu,
+            "metal" => Self::Metal,
+            _ => Self::Other,
+        }
+    }
+
+    /// Stable lowercase name safe for diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Runtime backend preference for engines that support more than one backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BackendPreference {
+    /// Use the compiled acceleration backend when available and fall back to
+    /// CPU if it is unavailable or fails to initialize.
+    #[default]
+    Auto,
+    /// Use CPU inference only and never initialize an accelerator.
+    Cpu,
+}
 
 /// Canonical engine input rate. Engines accept mono signed 16-bit PCM at this
 /// rate; callers normalize capture and import audio before crossing the
@@ -316,6 +380,12 @@ pub trait SpeechEngine {
 
     /// Current lifecycle state.
     fn lifecycle(&self) -> EngineLifecycle;
+
+    /// Active compute backend for the resident model, if the engine exposes a
+    /// native backend. `None` when unloaded, failed, or for the mock engine.
+    fn active_backend(&self) -> Option<ComputeBackend> {
+        None
+    }
 
     /// Load and verify a model. Returns its metadata. Loading replaces an
     /// idle model but is rejected while a transcription is active.

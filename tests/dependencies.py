@@ -2,6 +2,7 @@
 import copy
 import json
 import pathlib
+import platform
 import re
 import subprocess
 
@@ -116,6 +117,7 @@ manifest = parse_manifest((root / "Cargo.toml").read_text())
 REQUIRED_MEMBERS = {
     "crates/voxa-audio",
     "crates/voxa-core",
+    "crates/voxa-models",
     "crates/voxa-platform",
     "crates/voxa-platform-macos",
     "crates/voxa-platform-linux",
@@ -128,6 +130,7 @@ REQUIRED_MEMBERS = {
 }
 SHARED = {
     "voxa-audio",
+    "voxa-models",
     "voxa-speech-client",
     "voxa-speech-engine",
     "voxa-speech-protocol",
@@ -148,7 +151,7 @@ SHARED = {
     "voxa-platform",
     "voxa-platform-macos",
 }
-ROOT_DEPS = SHARED - {"voxa-audio", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-audio", "voxa-models", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
 MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
@@ -349,6 +352,25 @@ assert audio == {
     "memchr",
 }, audio
 
+models = packages(tree("-p", "voxa-models", "-e", "normal", "--prefix", "none"))
+expected_models = {
+    "voxa-models",
+    "voxa-platform",
+    "sha2",
+    "cfg-if",
+    "cpufeatures",
+    "digest",
+    "block-buffer",
+    "generic-array",
+    "typenum",
+    "crypto-common",
+}
+# cpufeatures depends on libc only for some architectures (including Apple
+# Silicon and aarch64/loongarch64 Linux), not x86_64 Linux CI runners.
+if platform.machine().lower() in {"arm64", "aarch64", "loongarch64"}:
+    expected_models.add("libc")
+assert models == expected_models, models
+
 protocol = packages(tree("-p", "voxa-speech-protocol", "-e", "normal", "--prefix", "none"))
 transport = packages(tree("-p", "voxa-speech-transport", "-e", "normal", "--prefix", "none"))
 assert transport == protocol | {"voxa-speech-transport"}, transport
@@ -367,6 +389,35 @@ engine = packages(tree("-p", "voxa-speech-engine", "-e", "normal", "--prefix", "
 assert engine == {"voxa-speech-engine"}, engine
 speech = packages(tree("-p", "voxa-speech", "-e", "normal", "--prefix", "none"))
 assert speech == transport | {"voxa-speech", "voxa-speech-engine"}, speech
+
+# Worker Metal acceleration is compiled directly into the worker graph. It must
+# never pull GPUI renderer or desktop platform libraries into CPU fallback.
+macos = "aarch64-apple-darwin"
+for features in ("parakeet-metal", "whisper-metal"):
+    speech_metal = graph("voxa-speech", macos, "--features", features)
+    assert "transcribe-cpp" in speech_metal, (features, speech_metal)
+    assert "gpui" not in speech_metal, (features, speech_metal)
+    assert not (PLATFORM_LIBRARIES & speech_metal), (
+        f"unexpected libraries for {features}: {sorted(PLATFORM_LIBRARIES & speech_metal)}"
+    )
+speech_metal_features = tree(
+    "-p",
+    "voxa-speech",
+    "--features",
+    "parakeet-metal,whisper-metal",
+    "--target",
+    macos,
+    "-e",
+    "features",
+    "--prefix",
+    "none",
+    "-i",
+    "transcribe-cpp",
+)
+assert has_feature(speech_metal_features, "transcribe-cpp", "metal")
+assert has_feature(speech_metal_features, "voxa-speech-engine", "parakeet-metal")
+assert has_feature(speech_metal_features, "voxa-speech-engine", "whisper-metal")
+assert "gpui" not in speech_metal_features
 
 for crate in ("voxa-platform",):
     output = tree("-p", crate, "-e", "normal", "--prefix", "none")
