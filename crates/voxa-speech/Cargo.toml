@@ -10,6 +10,10 @@ voxa-speech-engine.workspace = true
 
 [features]
 default = []
+# Real Parakeet streaming inference through the isolated worker (CPU path).
+parakeet = ["voxa-speech-engine/parakeet"]
+# Parakeet inference with the Metal backend enabled where supported.
+parakeet-metal = ["parakeet", "voxa-speech-engine/parakeet-metal"]
 # Real Whisper inference through the isolated worker (CPU path).
 whisper = ["voxa-speech-engine/whisper"]
 # Whisper inference with the Metal backend enabled where supported.

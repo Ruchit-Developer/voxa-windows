@@ -21,7 +21,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use voxa_speech::{USAGE, Worker, WorkerError};
-use voxa_speech_engine::{WHISPER_BASE_FILE, WhisperEngine};
+use voxa_speech_engine::{
+    BackendPreference, ComputeBackend, EngineModel, SpeechEngine, TranscriptionRequest,
+    WHISPER_BASE_FILE, WhisperEngine,
+};
 use voxa_speech_protocol::{
     AudioFormat, ClientHello, Command, Event, LanguageHint, MAX_CHUNK_SAMPLES, ModelPath,
     ModelSpec, RecognitionOptions, RequestId, TerminalError,
@@ -168,8 +171,11 @@ fn read_pcm(path: &Path) -> Vec<i16> {
     pairs.iter().copied().map(i16::from_le_bytes).collect()
 }
 
-fn direct_whisper_baseline(model_path: &Path, samples: &[i16], language: &str) -> String {
-    let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
+fn direct_whisper_with_model(
+    model: &transcribe_cpp::Model,
+    samples: &[i16],
+    language: &str,
+) -> String {
     let mut session = model.session().expect("open baseline session");
     let options = transcribe_cpp::RunOptions {
         language: Some(language.to_owned()),
@@ -181,6 +187,28 @@ fn direct_whisper_baseline(model_path: &Path, samples: &[i16], language: &str) -
         .collect();
     let transcript = session.run(&pcm, &options).expect("baseline whisper run");
     transcript.text.trim().to_owned()
+}
+
+fn direct_whisper_baseline(model_path: &Path, samples: &[i16], language: &str) -> String {
+    let model = transcribe_cpp::Model::load(model_path).expect("load baseline model");
+    direct_whisper_with_model(&model, samples, language)
+}
+
+fn direct_whisper_baseline_with_backend(
+    model_path: &Path,
+    samples: &[i16],
+    language: &str,
+    backend: transcribe_cpp::Backend,
+) -> String {
+    let model = transcribe_cpp::Model::load_with(
+        model_path,
+        &transcribe_cpp::ModelOptions {
+            backend,
+            ..Default::default()
+        },
+    )
+    .expect("load baseline model");
+    direct_whisper_with_model(&model, samples, language)
 }
 
 fn link_or_copy(from: &Path, to: &Path) {
@@ -459,7 +487,7 @@ fn executable_selects_real_whisper_engine_from_cli() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("cli-missing"), "{stderr}");
-    assert!(USAGE.contains("--engine whisper"));
+    assert!(USAGE.contains("whisper") && USAGE.contains("--backend"));
 
     let unsupported = Process::new(env!("CARGO_BIN_EXE_voxa-speech"))
         .args(["--engine", "other"])
@@ -607,6 +635,126 @@ fn offline_reload_and_local_model_paths_work_with_verified_fixture() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("secret"), "{stderr}");
     assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+}
+
+const CPU_FALLBACK_CHILD: &str = "VOXA_WHISPER_GPU_UNAVAILABLE_CHILD";
+
+fn run_whisper_cpu_fallback_fixture() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    if cfg!(feature = "whisper-metal") {
+        assert!(
+            !transcribe_cpp::backend_available(transcribe_cpp::Backend::Metal),
+            "TRANSCRIBE_BACKENDS=cpu must hide Metal in the child"
+        );
+    }
+    let baseline = direct_whisper_baseline_with_backend(
+        &model_path,
+        &samples,
+        "en",
+        transcribe_cpp::Backend::Cpu,
+    );
+    let dir = TempDir::new("gpu-unavailable");
+    link_or_copy(&model_path, &dir.path().join(WHISPER_BASE_FILE));
+    let mut engine =
+        WhisperEngine::new(dir.path()).with_backend_preference(BackendPreference::Auto);
+    engine
+        .load_model(EngineModel::WhisperBase)
+        .expect("load Whisper with Metal unavailable");
+    assert_eq!(engine.active_backend(), Some(ComputeBackend::Cpu));
+    let result = engine
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::WhisperBase, false)
+                .with_language(voxa_speech_engine::LanguageHint::code("en").unwrap()),
+            &samples,
+        )
+        .expect("CPU fallback transcription");
+    assert_eq!(result.text, baseline);
+    eprintln!(
+        "whisper CPU fallback active_backend={} finalization_ms={}",
+        engine.active_backend().unwrap().as_str(),
+        result.finalization_ms
+    );
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn verified_fixture_supports_cpu_preference_and_unavailable_gpu_fallback() {
+    if std::env::var_os(CPU_FALLBACK_CHILD).is_some() {
+        run_whisper_cpu_fallback_fixture();
+        return;
+    }
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let mut native = WhisperEngine::new(fixture_target());
+    native
+        .load_model(EngineModel::WhisperBase)
+        .expect("load fixture through default backend");
+    let expected = if cfg!(feature = "whisper-metal")
+        && transcribe_cpp::backend_available(transcribe_cpp::Backend::Metal)
+    {
+        ComputeBackend::Metal
+    } else {
+        ComputeBackend::Cpu
+    };
+    assert_eq!(native.active_backend(), Some(expected));
+    let default_baseline = direct_whisper_baseline_with_backend(
+        &model_path,
+        &samples,
+        "en",
+        if expected == ComputeBackend::Metal {
+            transcribe_cpp::Backend::Metal
+        } else {
+            transcribe_cpp::Backend::Cpu
+        },
+    );
+    let result = native
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::WhisperBase, false)
+                .with_language(voxa_speech_engine::LanguageHint::code("en").unwrap()),
+            &samples,
+        )
+        .expect("default backend transcription");
+    assert_eq!(result.text, default_baseline);
+    eprintln!(
+        "whisper default active_backend={} finalization_ms={}",
+        expected.as_str(),
+        result.finalization_ms
+    );
+
+    let cpu_baseline = direct_whisper_baseline_with_backend(
+        &model_path,
+        &samples,
+        "en",
+        transcribe_cpp::Backend::Cpu,
+    );
+    let dir = TempDir::new("cpu-preference");
+    link_or_copy(&model_path, &dir.path().join(WHISPER_BASE_FILE));
+    let mut cpu = WhisperEngine::new(dir.path()).with_backend_preference(BackendPreference::Cpu);
+    cpu.load_model(EngineModel::WhisperBase)
+        .expect("load Whisper on CPU");
+    assert_eq!(cpu.active_backend(), Some(ComputeBackend::Cpu));
+    let result = cpu
+        .transcribe(
+            TranscriptionRequest::new(EngineModel::WhisperBase, false)
+                .with_language(voxa_speech_engine::LanguageHint::code("en").unwrap()),
+            &samples,
+        )
+        .expect("CPU transcription");
+    assert_eq!(result.text, cpu_baseline);
+
+    let status = Process::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "verified_fixture_supports_cpu_preference_and_unavailable_gpu_fallback",
+            "--nocapture",
+        ])
+        .env("TRANSCRIBE_BACKENDS", "cpu")
+        .env(CPU_FALLBACK_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "CPU fallback child failed: {status:?}");
 }
 
 #[test]

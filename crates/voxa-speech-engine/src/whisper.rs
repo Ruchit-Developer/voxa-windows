@@ -17,12 +17,12 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use transcribe_cpp::{CancelToken, Model, RunOptions, Session};
+use transcribe_cpp::{CancelToken, RunOptions, Session};
 
 use crate::{
-    CHANNELS, EngineError, EngineLifecycle, EngineModel, LanguageHint, LanguageSupport,
-    ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ, SpeechEngine, Transcription,
-    TranscriptionRequest,
+    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineLifecycle, EngineModel,
+    LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ,
+    SpeechEngine, Transcription, TranscriptionRequest, native,
 };
 
 /// File name of the Whisper Base weights inside the configured models directory.
@@ -44,6 +44,8 @@ pub struct WhisperEngine {
     loaded: Option<LoadedModel>,
     active: Option<ActiveWhisper>,
     failed: bool,
+    backend_preference: BackendPreference,
+    active_backend: Option<ComputeBackend>,
 }
 
 struct LoadedModel {
@@ -63,6 +65,7 @@ impl fmt::Debug for WhisperEngine {
         // Omit the models directory path from diagnostics.
         f.debug_struct("WhisperEngine")
             .field("lifecycle", &self.lifecycle())
+            .field("active_backend", &self.active_backend)
             .finish_non_exhaustive()
     }
 }
@@ -75,7 +78,15 @@ impl WhisperEngine {
             loaded: None,
             active: None,
             failed: false,
+            backend_preference: BackendPreference::Auto,
+            active_backend: None,
         }
+    }
+
+    /// Select whether Metal is preferred with CPU fallback or CPU is required.
+    pub fn with_backend_preference(mut self, preference: BackendPreference) -> Self {
+        self.backend_preference = preference;
+        self
     }
 
     /// Configured directory for built-in model files.
@@ -131,24 +142,32 @@ impl WhisperEngine {
         Ok(())
     }
 
-    fn open(kind: EngineModel, path: &Path) -> Result<LoadedModel, EngineError> {
+    fn open(
+        kind: EngineModel,
+        path: &Path,
+        preference: BackendPreference,
+    ) -> Result<(LoadedModel, ComputeBackend), EngineError> {
         Self::verify(kind, path)?;
-        let model = Model::load(path).map_err(|_| EngineError::ModelUnavailable)?;
-        let capabilities = model
-            .capabilities()
-            .map_err(|_| EngineError::ModelUnavailable)?;
-        if model.arch() != "whisper" || capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32 {
-            return Err(EngineError::UnsupportedModel);
-        }
-        let languages = LanguageSupport::List {
-            auto_detect: capabilities.supports_language_detect || capabilities.languages.len() == 1,
-            codes: capabilities.languages,
-        };
-        let session = model.session().map_err(|_| EngineError::ModelUnavailable)?;
-        Ok(LoadedModel {
-            model: kind,
-            session,
-            languages,
+        let metal_build = cfg!(feature = "whisper-metal");
+        native::load_with_fallback(path, preference, metal_build, |model, _backend| {
+            let capabilities = model
+                .capabilities()
+                .map_err(|_| EngineError::ModelUnavailable)?;
+            if model.arch() != "whisper" || capabilities.native_sample_rate != SAMPLE_RATE_HZ as i32
+            {
+                return Err(EngineError::UnsupportedModel);
+            }
+            let languages = LanguageSupport::List {
+                auto_detect: capabilities.supports_language_detect
+                    || capabilities.languages.len() == 1,
+                codes: capabilities.languages,
+            };
+            let session = model.session().map_err(|_| EngineError::ModelUnavailable)?;
+            Ok(LoadedModel {
+                model: kind,
+                session,
+                languages,
+            })
         })
     }
 
@@ -197,6 +216,10 @@ impl SpeechEngine for WhisperEngine {
         }
     }
 
+    fn active_backend(&self) -> Option<ComputeBackend> {
+        self.active_backend
+    }
+
     fn load_model(&mut self, model: EngineModel) -> Result<ModelMetadata, EngineError> {
         self.load_model_with_path(model, None)
     }
@@ -214,6 +237,7 @@ impl SpeechEngine for WhisperEngine {
             Ok(path) => path,
             Err(error) => {
                 self.loaded = None;
+                self.active_backend = None;
                 self.failed = true;
                 return Err(error);
             }
@@ -221,13 +245,16 @@ impl SpeechEngine for WhisperEngine {
         // Release the idle model before opening its replacement so two sets of
         // weights are never resident at once, including on failure.
         self.loaded = None;
-        match Self::open(model, &path) {
-            Ok(loaded) => {
+        self.active_backend = None;
+        match Self::open(model, &path, self.backend_preference) {
+            Ok((loaded, backend)) => {
                 self.loaded = Some(loaded);
+                self.active_backend = Some(backend);
                 self.failed = false;
                 self.metadata(model)
             }
             Err(error) => {
+                self.active_backend = None;
                 self.failed = true;
                 Err(error)
             }
@@ -239,6 +266,7 @@ impl SpeechEngine for WhisperEngine {
             return Err(EngineError::NotReady);
         }
         self.loaded = None;
+        self.active_backend = None;
         self.failed = false;
         Ok(())
     }
