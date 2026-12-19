@@ -961,6 +961,103 @@ fn metal_fixture_records_latency_memory_and_cpu_fallback() {
 
 #[test]
 #[ignore = "requires verified Parakeet GGUF and target/dictation.pcm"]
+fn repeated_model_switching_measures_loads_and_preserves_active_session() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let baseline = direct_parakeet_baseline(&model_path, &samples);
+    let dir = TempDir::new("switching");
+    link_or_copy(&model_path, &dir.path().join(PARAKEET_FILE));
+    let custom_model = ModelSpec::CustomGguf {
+        path: ModelPath::new(model_path.to_str().unwrap()).unwrap(),
+    };
+    let mut worker = InteractiveWorker::spawn(dir.path());
+    let mut total = Duration::ZERO;
+    let mut slowest = Duration::ZERO;
+    const CYCLES: u64 = 8;
+    for cycle in 0..CYCLES {
+        let model = if cycle % 2 == 0 {
+            parakeet()
+        } else {
+            custom_model.clone()
+        };
+        let load_id = id(10 + cycle * 2);
+        let transcribe_id = id(11 + cycle * 2);
+        let started = Instant::now();
+        worker.load_ready(load_id, model.clone());
+        let elapsed = started.elapsed();
+        total += elapsed;
+        slowest = slowest.max(elapsed);
+        worker.transcribe_and_expect(transcribe_id, model, &samples, &baseline);
+    }
+
+    // An active session blocks replacement and unload without disturbing its
+    // model or audio, then switching succeeds after the final.
+    worker.load_ready(id(100), parakeet());
+    worker.send(&Command::BeginAudio {
+        request_id: id(101),
+        model: parakeet(),
+        session_id: 9,
+        format: AudioFormat::CANONICAL,
+        options: RecognitionOptions {
+            live_preview: false,
+            language: LanguageHint::new("en").unwrap(),
+            vocabulary: Vec::new(),
+        },
+    });
+    worker.expect(Event::AudioAccepted {
+        request_id: id(101),
+        format: AudioFormat::CANONICAL,
+    });
+    worker.send(&Command::LoadModel {
+        request_id: id(102),
+        model: custom_model.clone(),
+        unload_after_minutes: None,
+    });
+    worker.expect(Event::Error {
+        request_id: id(102),
+        error: TerminalError::NotReady,
+    });
+    worker.send(&Command::UnloadModel {
+        request_id: id(103),
+    });
+    worker.expect(Event::Error {
+        request_id: id(103),
+        error: TerminalError::NotReady,
+    });
+    let chunks = samples.len().div_ceil(REFERENCE_CHUNK) as u32;
+    for (index, chunk) in samples.chunks(REFERENCE_CHUNK).enumerate() {
+        let sequence = index as u32 + 1;
+        write_audio(&mut worker.stdin, id(101), sequence, chunk).unwrap();
+        worker.expect(Event::AudioAck {
+            request_id: id(101),
+            sequence,
+            samples: chunk.len() as u32,
+        });
+    }
+    worker.send(&Command::EndAudio {
+        request_id: id(101),
+        last_sequence: chunks,
+    });
+    let Event::Final { text, model, .. } = worker.next_event() else {
+        panic!("expected Final after EndAudio");
+    };
+    assert_eq!(text, baseline);
+    assert_eq!(model, parakeet());
+    worker.load_ready(id(104), custom_model.clone());
+    worker.unload(id(105));
+    let stderr = worker.finish();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+    eprintln!(
+        "parakeet repeated switching cycles={CYCLES} total_load_ms={} average_load_ms={:.1} slowest_load_ms={}",
+        total.as_millis(),
+        total.as_millis() as f64 / CYCLES as f64,
+        slowest.as_millis(),
+    );
+}
+
+#[test]
+#[ignore = "requires verified Parakeet GGUF and target/dictation.pcm"]
 fn unsupported_language_is_rejected_before_audio() {
     let model_path = fixture_model();
     let dir = TempDir::new("language");

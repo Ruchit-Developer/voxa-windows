@@ -13,8 +13,9 @@
 //! clip at 16 kHz mono.
 
 use std::{
+    collections::VecDeque,
     fs,
-    io::{BufReader, Write},
+    io::{self, BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
     sync::{
@@ -24,7 +25,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use voxa_speech::{USAGE, Worker, WorkerError};
+use voxa_speech::{USAGE, Worker, WorkerError, serve_whisper_with_preference_and_idle_minute};
 use voxa_speech_engine::{
     BackendPreference, ComputeBackend, EngineModel, SpeechEngine, TranscriptionRequest,
     WHISPER_BASE_FILE, WhisperEngine,
@@ -97,12 +98,21 @@ fn serve_worker(
 }
 
 fn write_load(input: &mut impl Write, request: RequestId, model: ModelSpec) {
+    write_load_with_timeout(input, request, model, None);
+}
+
+fn write_load_with_timeout(
+    input: &mut impl Write,
+    request: RequestId,
+    model: ModelSpec,
+    unload_after_minutes: Option<u16>,
+) {
     write_command(
         input,
         &Command::LoadModel {
             request_id: request,
             model,
-            unload_after_minutes: None,
+            unload_after_minutes,
         },
     )
     .unwrap();
@@ -895,6 +905,212 @@ fn metal_fixture_records_latency_memory_and_cpu_fallback() {
         cpu_rss_kb as f64 / 1024.0,
     );
     assert!(rss_kb > 0 && cpu_rss_kb > 0);
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn repeated_model_switching_measures_loads_and_preserves_active_session() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let baseline = direct_whisper_baseline(&model_path, &samples, "en");
+    let dir = TempDir::new("switching");
+    link_or_copy(&model_path, &dir.path().join(WHISPER_BASE_FILE));
+    let custom_model = ModelSpec::CustomGguf {
+        path: ModelPath::new(model_path.to_str().unwrap()).unwrap(),
+    };
+    let mut worker = InteractiveWorker::spawn(dir.path());
+    let mut total = Duration::ZERO;
+    let mut slowest = Duration::ZERO;
+    const CYCLES: u64 = 8;
+    for cycle in 0..CYCLES {
+        let model = if cycle % 2 == 0 {
+            whisper_base()
+        } else {
+            custom_model.clone()
+        };
+        let load_id = id(10 + cycle * 2);
+        let transcribe_id = id(11 + cycle * 2);
+        let started = Instant::now();
+        worker.load_ready(load_id, model.clone());
+        let elapsed = started.elapsed();
+        total += elapsed;
+        slowest = slowest.max(elapsed);
+        worker.transcribe_and_expect(transcribe_id, model, &samples, &baseline);
+    }
+
+    worker.load_ready(id(100), whisper_base());
+    worker.send(&Command::BeginAudio {
+        request_id: id(101),
+        model: whisper_base(),
+        session_id: 9,
+        format: AudioFormat::CANONICAL,
+        options: RecognitionOptions {
+            live_preview: false,
+            language: LanguageHint::new("en").unwrap(),
+            vocabulary: Vec::new(),
+        },
+    });
+    worker.expect(Event::AudioAccepted {
+        request_id: id(101),
+        format: AudioFormat::CANONICAL,
+    });
+    worker.send(&Command::LoadModel {
+        request_id: id(102),
+        model: custom_model.clone(),
+        unload_after_minutes: None,
+    });
+    worker.expect(Event::Error {
+        request_id: id(102),
+        error: TerminalError::NotReady,
+    });
+    worker.send(&Command::UnloadModel {
+        request_id: id(103),
+    });
+    worker.expect(Event::Error {
+        request_id: id(103),
+        error: TerminalError::NotReady,
+    });
+    let chunks = samples.len().div_ceil(MAX_CHUNK_SAMPLES as usize) as u32;
+    for (index, chunk) in samples.chunks(MAX_CHUNK_SAMPLES as usize).enumerate() {
+        let sequence = index as u32 + 1;
+        write_audio(&mut worker.stdin, id(101), sequence, chunk).unwrap();
+        worker.expect(Event::AudioAck {
+            request_id: id(101),
+            sequence,
+            samples: chunk.len() as u32,
+        });
+    }
+    worker.send(&Command::EndAudio {
+        request_id: id(101),
+        last_sequence: chunks,
+    });
+    let Event::Final { text, model, .. } = worker.next_event() else {
+        panic!("expected Final after EndAudio");
+    };
+    assert_eq!(text, baseline);
+    assert_eq!(model, whisper_base());
+    worker.load_ready(id(104), custom_model.clone());
+    worker.unload(id(105));
+    let stderr = worker.finish();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+    eprintln!(
+        "whisper repeated switching cycles={CYCLES} total_load_ms={} average_load_ms={:.1} slowest_load_ms={}",
+        total.as_millis(),
+        total.as_millis() as f64 / CYCLES as f64,
+        slowest.as_millis(),
+    );
+}
+
+struct TimedReader {
+    segments: VecDeque<(Duration, Vec<u8>)>,
+    current: Cursor<Vec<u8>>,
+}
+
+impl TimedReader {
+    fn new(segments: Vec<(Duration, Vec<u8>)>) -> Self {
+        Self {
+            segments: segments.into(),
+            current: Cursor::new(Vec::new()),
+        }
+    }
+}
+
+impl Read for TimedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.current.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            let Some((delay, bytes)) = self.segments.pop_front() else {
+                return Ok(0);
+            };
+            thread::sleep(delay);
+            self.current = Cursor::new(bytes);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires verified target/ggml-base.bin and target/dictation.pcm"]
+fn whisper_loop_idle_timer_waits_for_active_decode() {
+    let model_path = fixture_model();
+    let samples = read_pcm(&fixture_clip());
+    let baseline = direct_whisper_baseline(&model_path, &samples, "en");
+    let dir = TempDir::new("whisper-idle");
+    link_or_copy(&model_path, &dir.path().join(WHISPER_BASE_FILE));
+
+    let mut first = Vec::new();
+    write_client_hello(&mut first, &ClientHello::new("whisper-idle").unwrap()).unwrap();
+    write_load_with_timeout(&mut first, id(1), whisper_base(), Some(1));
+    write_command(
+        &mut first,
+        &Command::BeginAudio {
+            request_id: id(2),
+            model: whisper_base(),
+            session_id: 7,
+            format: AudioFormat::CANONICAL,
+            options: RecognitionOptions {
+                live_preview: false,
+                language: LanguageHint::new("en").unwrap(),
+                vocabulary: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    write_audio(&mut first, id(2), 1, &samples).unwrap();
+    let mut end = Vec::new();
+    write_command(
+        &mut end,
+        &Command::EndAudio {
+            request_id: id(2),
+            last_sequence: 1,
+        },
+    )
+    .unwrap();
+    let reader = TimedReader::new(vec![
+        (Duration::ZERO, first),
+        (Duration::from_millis(140), end),
+        (Duration::from_millis(900), Vec::new()),
+    ]);
+    let mut output = Vec::new();
+    serve_whisper_with_preference_and_idle_minute(
+        reader,
+        &mut output,
+        Some(dir.path()),
+        BackendPreference::Auto,
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    let events = worker_events(&output);
+    let final_index = events
+        .iter()
+        .position(|event| {
+            matches!(event, Event::Final { request_id, text, .. }
+                if *request_id == id(2) && text == &baseline)
+        })
+        .unwrap_or_else(|| panic!("whisper final missing: {events:?} baseline={baseline:?}"));
+    let unload_index = events
+        .iter()
+        .position(|event| {
+            *event
+                == Event::ModelUnloaded {
+                    request_id: RequestId::IDLE_UNLOAD,
+                }
+        })
+        .expect("whisper idle unload missing");
+    assert!(
+        unload_index > final_index,
+        "active decode unloaded early: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::ModelUnloaded { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]

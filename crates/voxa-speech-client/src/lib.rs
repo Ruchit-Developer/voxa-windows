@@ -349,6 +349,14 @@ impl ModelTracking {
         };
     }
 
+    /// The worker emits a reserved, non-request ID when its idle timer
+    /// releases the model. This is the only unsolicited terminal model event,
+    /// so stale replies carrying real request IDs remain unable to roll back a
+    /// newer ready model.
+    fn idle_unloaded(&mut self) {
+        self.ready = None;
+    }
+
     fn restore_target(&self) -> Option<ModelTarget> {
         self.pending
             .back()
@@ -476,6 +484,11 @@ impl Shared {
             }
             sender
         };
+        if let Event::ModelUnloaded { request_id } = &event
+            && *request_id == RequestId::IDLE_UNLOAD
+        {
+            self.models.lock().unwrap().idle_unloaded();
+        }
         match sender {
             Some(sender) => {
                 // A dropped request is abandoned; discard its late response.
