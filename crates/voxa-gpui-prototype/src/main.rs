@@ -14,6 +14,8 @@ mod desktop;
 #[cfg(target_os = "macos")]
 mod feedback;
 #[cfg(target_os = "macos")]
+mod home;
+#[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
 mod overlay;

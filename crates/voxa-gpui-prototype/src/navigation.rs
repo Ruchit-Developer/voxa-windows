@@ -10,6 +10,7 @@ use crate::{
         DialogState, ModalDialog, NotificationBanner, NotificationCenter, ProgressIndicator,
         ProgressMode, ProgressOperation, ProgressTracker, RetryAction, ServiceFailure,
     },
+    home::{HomeState, HomeView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     theme::{StyledText, Theme, ThemeAppearance},
 };
@@ -39,6 +40,9 @@ const SECTIONS: [(&str, &str, &[&str]); 13] = [
     ("Components", "shift-c", &[]),
 ];
 
+const HOME_INDEX: usize = 0;
+const INSIGHTS_INDEX: usize = 1;
+const DICTIONARY_INDEX: usize = 2;
 const SETTINGS_INDEX: usize = 11;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
 
@@ -118,6 +122,7 @@ pub struct Dashboard {
     sidebar_focus: [FocusHandle; SECTIONS.len()],
     action_focus: [FocusHandle; CORE_ACTION_LABELS.len()],
     pages: [Page; SECTIONS.len()],
+    home: Entity<HomeView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -186,7 +191,6 @@ impl Dashboard {
                 .map_or_else(|| cx.focus_handle(), |f| f.focus.clone());
             Page { last_focus, fields }
         });
-        pages[0].last_focus.focus(window);
         let initial_theme = Theme::for_window(window);
         let preferences = cx.new(|cx| {
             GeneralPreferencesView::new(
@@ -206,6 +210,9 @@ impl Dashboard {
                     if dashboard.theme != theme {
                         dashboard.theme = theme;
                         dashboard
+                            .home
+                            .update(cx, |home, cx| home.set_theme(theme, cx));
+                        dashboard
                             .demo
                             .update(cx, |demo, cx| demo.set_theme(theme, cx));
                         cx.notify();
@@ -214,6 +221,48 @@ impl Dashboard {
             });
         });
         let theme = Theme::from_appearance(preferences.read(cx).resolved_appearance());
+        let initial_home_state = HomeState {
+            history_enabled: preferences.read(cx).save_history(),
+            automatic_paste: capabilities.automatic_paste,
+            ..Default::default()
+        };
+        let home = cx.new(|cx| HomeView::new(theme, bridge.clone(), initial_home_state, window, cx));
+        let weak_home = home.downgrade();
+        preferences.update(cx, |prefs, _| {
+            prefs.set_on_preferences_change(move |updated, _, cx| {
+                let save_history = updated.save_history;
+                let _ = weak_home.update(cx, |home, cx| {
+                    home.set_history_enabled(save_history, cx);
+                });
+            });
+        });
+        let weak_prefs = preferences.downgrade();
+        let weak_open_settings = cx.weak_entity();
+        let weak_open_insights = cx.weak_entity();
+        let weak_open_dictionary = cx.weak_entity();
+        home.update(cx, |home, cx| {
+            home.set_on_enable_history(move |window, cx| {
+                let _ = weak_prefs.update(cx, |prefs, cx| {
+                    let _ = prefs.set_save_history(true, window, cx);
+                });
+            });
+            home.set_on_open_settings(move |window, cx| {
+                let _ = weak_open_settings.update(cx, |dashboard, cx| {
+                    dashboard.navigate(SETTINGS_INDEX, window, cx);
+                });
+            });
+            home.set_on_open_insights(move |window, cx| {
+                let _ = weak_open_insights.update(cx, |dashboard, cx| {
+                    dashboard.navigate(INSIGHTS_INDEX, window, cx);
+                });
+            });
+            home.set_on_open_dictionary(move |window, cx| {
+                let _ = weak_open_dictionary.update(cx, |dashboard, cx| {
+                    dashboard.navigate(DICTIONARY_INDEX, window, cx);
+                });
+            });
+            home.focus_initial(window, cx);
+        });
         let demo = cx.new(|cx| ComponentDemo::new(theme, cx));
         let dialog_confirm_focus = cx.focus_handle().tab_stop(true);
         let dialog_cancel_focus = cx.focus_handle().tab_stop(true);
@@ -227,6 +276,7 @@ impl Dashboard {
                 if this.theme.appearance != resolved {
                     let theme = Theme::from_appearance(resolved);
                     this.theme = theme;
+                    this.home.update(cx, |home, cx| home.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
@@ -258,6 +308,7 @@ impl Dashboard {
             sidebar_focus,
             action_focus,
             pages,
+            home,
             preferences,
             demo,
             bridge,
@@ -291,6 +342,7 @@ impl Dashboard {
         let theme = Theme::from_appearance(appearance);
         if self.theme != theme {
             self.theme = theme;
+            self.home.update(cx, |home, cx| home.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             self.preferences
                 .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
@@ -309,7 +361,10 @@ impl Dashboard {
     }
 
     fn focus_active_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active == COMPONENTS_INDEX {
+        if self.active == HOME_INDEX {
+            self.home
+                .update(cx, |home, cx| home.focus_initial(window, cx));
+        } else if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
         } else if self.active == SETTINGS_INDEX {
@@ -376,7 +431,9 @@ impl Dashboard {
             AccessibleRole::Main,
             SECTIONS[self.active].0,
         ));
-        if self.active == COMPONENTS_INDEX {
+        if self.active == HOME_INDEX {
+            nodes.extend(self.home.read(cx).accessible_nodes());
+        } else if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
         } else if self.active == SETTINGS_INDEX {
             nodes.extend(self.preferences.read(cx).accessible_nodes());
@@ -582,9 +639,11 @@ fn core_action_button(
 impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
+        let home_active = active == HOME_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page = demo_active || settings_active;
+        let custom_page = home_active || demo_active || settings_active;
+        let home = self.home.clone();
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -720,6 +779,7 @@ impl Render for Dashboard {
         };
         let active_progress = self.snapshot.and_then(snapshot_progress);
         let notifications: Vec<_> = self.notifications.items().to_vec();
+        let home_notifications = notifications.clone();
         let active_dialog = self.dialog;
         let core_panel = div()
             .id("core-status")
@@ -875,7 +935,9 @@ impl Render for Dashboard {
                     .text_token(theme.typography.small)
                     .text_color(theme.palette.text_secondary)
                     .whitespace_normal()
-                    .child(if demo_active {
+                    .child(if home_active {
+                        "Live recording status, device setup, and local activity."
+                    } else if demo_active {
                         "Interactive component gallery • Draft state only."
                     } else if settings_active {
                         "General preferences • Validated and saved automatically."
@@ -885,6 +947,40 @@ impl Render for Dashboard {
                         "Preview only • Changes are discarded when you close this window."
                     }),
             )
+            .when(home_active, |panel| {
+                panel
+                    .when_some(active_progress, |panel, operation| {
+                        panel.child(
+                            ProgressIndicator::new(theme, "dashboard-progress", operation)
+                                .on_cancel(cx.listener(move |this, _, window, cx| {
+                                    if let Some(session) = active_session {
+                                        this.dispatch(AppCommand::CancelRecording(session), cx);
+                                    }
+                                    this.focus_active_content(window, cx);
+                                })),
+                        )
+                    })
+                    .children(home_notifications.into_iter().map(|item| {
+                        let id = item.id();
+                        let banner_id = format!("dashboard-notification-{}", id.get());
+                        let retry_action = item.retry_action();
+                        let mut banner = NotificationBanner::new(theme, banner_id, item)
+                            .on_dismiss(cx.listener(move |this, _, window, cx| {
+                                this.notifications.dismiss(id);
+                                this.focus_active_content(window, cx);
+                                cx.notify();
+                            }));
+                        if let Some(action) = retry_action {
+                            banner = banner.on_retry(cx.listener(move |this, _, window, cx| {
+                                this.notifications.dismiss(id);
+                                this.focus_active_content(window, cx);
+                                this.retry_failure(action, cx);
+                            }));
+                        }
+                        banner
+                    }))
+                    .child(home)
+            })
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
             .when(!custom_page, |panel| {
@@ -1692,5 +1788,114 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[gpui::test]
+    fn home_dashboard_syncs_live_with_settings_history_toggle_and_quick_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+
+        // Default preferences keep history disabled -> Home shows the history-disabled empty state.
+        assert!(visual.debug_bounds("home-history-empty-disabled").is_some());
+        assert!(visual.debug_bounds("home-history-empty-ready").is_none());
+
+        // Clicking "Turn on history" on Home persists through Settings and switches live.
+        let enable_history = visual
+            .debug_bounds("home-enable-history")
+            .expect("enable history button")
+            .center();
+        visual.simulate_click(enable_history, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.preferences.read(cx).save_history());
+            assert!(view.home.read(cx).state().history_enabled);
+            let nodes = view.home.read(cx).accessible_nodes();
+            assert!(nodes.iter().any(|n| n.id == "home-history-empty-ready"));
+            assert!(!nodes.iter().any(|n| n.id == "home-history-empty-disabled"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("home-history-empty-ready").is_some());
+
+        // Disable history from Settings and verify Home updates to the disabled empty state.
+        let open_settings = visual
+            .debug_bounds("home-open-settings")
+            .expect("open settings button")
+            .center();
+        visual.simulate_click(open_settings, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Settings");
+            let _ = window.draw(cx);
+        });
+        let save_history_toggle = visual
+            .debug_bounds("prefs-save-history")
+            .expect("save history toggle")
+            .center();
+        visual.simulate_click(save_history_toggle, Default::default());
+        visual.simulate_keystrokes("cmd-1");
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(!view.preferences.read(cx).save_history());
+            assert!(!view.home.read(cx).state().history_enabled);
+            let nodes = view.home.read(cx).accessible_nodes();
+            assert!(nodes.iter().any(|n| n.id == "home-history-empty-disabled"));
+            assert!(!nodes.iter().any(|n| n.id == "home-history-empty-ready"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("home-history-empty-disabled").is_some());
+
+        // Quick navigation actions jump to Insights and Dictionary.
+        let insights = visual
+            .debug_bounds("home-view-insights")
+            .expect("view insights button")
+            .center();
+        visual.simulate_click(insights, Default::default());
+        visual.update(|_, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Insights");
+        });
+
+        visual.simulate_keystrokes("cmd-1");
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let dictionary = visual
+            .debug_bounds("home-open-dictionary")
+            .expect("open dictionary button")
+            .center();
+        visual.simulate_click(dictionary, Default::default());
+        visual.update(|_, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Dictionary");
+        });
+    }
+
+    #[gpui::test]
+    fn home_dashboard_fits_minimum_and_default_windows_in_both_appearances(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (_owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let home_root = visual
+                    .debug_bounds("voxa-home-dashboard")
+                    .expect("home root");
+                assert_inside(home_root, content, "home dashboard");
+                for id in ["home-status-card", "home-setup-card", "home-activity-card"] {
+                    let card = visual.debug_bounds(id).expect("home card");
+                    assert!(
+                        card.origin.x >= home_root.origin.x
+                            && card.origin.x + card.size.width
+                                <= home_root.origin.x + home_root.size.width,
+                        "{id} clips horizontally in {appearance:?} at {width}x{height}"
+                    );
+                }
+            }
+        }
     }
 }

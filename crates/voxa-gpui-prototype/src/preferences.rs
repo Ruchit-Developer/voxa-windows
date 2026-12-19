@@ -44,6 +44,7 @@ const PREFERENCES_FILENAME: &str = "general-preferences-v1.json";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type AppearanceChangeListener = Rc<dyn Fn(ThemeAppearance, &mut Window, &mut App)>;
+type PreferencesChangeListener = Rc<dyn Fn(&GeneralPreferences, &mut Window, &mut App)>;
 
 /// User-selectable color theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -783,6 +784,7 @@ pub struct GeneralPreferencesView {
     preferences: GeneralPreferences,
     bridge: AppBridge,
     on_appearance_change: Option<AppearanceChangeListener>,
+    on_preferences_change: Option<PreferencesChangeListener>,
     appearance_open: bool,
     idle_unload_open: bool,
     history_days_open: bool,
@@ -890,6 +892,7 @@ impl GeneralPreferencesView {
             preferences,
             bridge,
             on_appearance_change: None,
+            on_preferences_change: None,
             appearance_open: false,
             idle_unload_open: false,
             history_days_open: false,
@@ -919,6 +922,31 @@ impl GeneralPreferencesView {
         listener: impl Fn(ThemeAppearance, &mut Window, &mut App) + 'static,
     ) {
         self.on_appearance_change = Some(Rc::new(listener));
+    }
+
+    pub fn set_on_preferences_change(
+        &mut self,
+        listener: impl Fn(&GeneralPreferences, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_preferences_change = Some(Rc::new(listener));
+    }
+
+    pub fn save_history(&self) -> bool {
+        self.preferences.save_history
+    }
+
+    pub fn set_save_history(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.preferences.save_history == enabled {
+            return true;
+        }
+        let mut candidate = self.preferences.clone();
+        candidate.save_history = enabled;
+        self.persist_update(candidate, window, cx)
     }
 
     pub fn resolved_appearance(&self) -> ThemeAppearance {
@@ -1037,6 +1065,9 @@ impl GeneralPreferencesView {
                     if let Some(listener) = self.on_appearance_change.clone() {
                         listener(next_appearance, window, cx);
                     }
+                }
+                if let Some(listener) = self.on_preferences_change.clone() {
+                    listener(&self.preferences, window, cx);
                 }
                 cx.notify();
                 true
