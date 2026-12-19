@@ -11,9 +11,14 @@ use crate::{
         Button, ButtonVariant, Select, SelectOptionClick, TextField, TextFieldState, Toggle,
         ValidationMessage,
     },
+    feedback::{
+        DialogState, ErrorStateCard, ModalDialog, NotificationBanner, NotificationCenter,
+        ProgressIndicator, ProgressMode, ProgressTracker, ServiceFailure,
+    },
     theme::{StyledText, Theme},
 };
 use gpui::{ClickEvent, Context, FocusHandle, Render, SharedString, Window, div, prelude::*, px};
+use voxa_core::AppError;
 
 pub struct ComponentDemo {
     theme: Theme,
@@ -46,6 +51,19 @@ pub struct ComponentDemo {
     select_disabled_focus: FocusHandle,
     select_busy_focus: FocusHandle,
     select_invalid_focus: FocusHandle,
+    notifications: NotificationCenter,
+    progress: ProgressTracker,
+    dialog: Option<DialogState>,
+    dialog_return_focus: Option<FocusHandle>,
+    show_error_card: bool,
+    feedback_retries: usize,
+    dialog_confirmations: usize,
+    feedback_fail_focus: FocusHandle,
+    feedback_blocked_focus: FocusHandle,
+    feedback_progress_focus: FocusHandle,
+    feedback_dialog_focus: FocusHandle,
+    dialog_confirm_focus: FocusHandle,
+    dialog_cancel_focus: FocusHandle,
 }
 
 impl ComponentDemo {
@@ -66,6 +84,12 @@ impl ComponentDemo {
         let select_disabled_focus = cx.focus_handle().tab_stop(false);
         let select_busy_focus = cx.focus_handle().tab_stop(false);
         let select_invalid_focus = active_focus(cx);
+        let feedback_fail_focus = active_focus(cx);
+        let feedback_blocked_focus = active_focus(cx);
+        let feedback_progress_focus = active_focus(cx);
+        let feedback_dialog_focus = active_focus(cx);
+        let dialog_confirm_focus = active_focus(cx);
+        let dialog_cancel_focus = active_focus(cx);
         Self {
             theme,
             name: TextFieldState::new("Ada Lovelace"),
@@ -97,7 +121,37 @@ impl ComponentDemo {
             select_disabled_focus,
             select_busy_focus,
             select_invalid_focus,
+            notifications: NotificationCenter::default(),
+            progress: ProgressTracker::new(),
+            dialog: None,
+            dialog_return_focus: None,
+            show_error_card: true,
+            feedback_retries: 0,
+            dialog_confirmations: 0,
+            feedback_fail_focus,
+            feedback_blocked_focus,
+            feedback_progress_focus,
+            feedback_dialog_focus,
+            dialog_confirm_focus,
+            dialog_cancel_focus,
         }
+    }
+
+    /// Dismiss the active demo dialog or topmost demo notification on Escape.
+    pub fn dismiss_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dialog.is_some() {
+            self.dialog = None;
+            if let Some(focus) = self.dialog_return_focus.take() {
+                focus.focus(window);
+            }
+            cx.notify();
+            return true;
+        }
+        if self.notifications.dismiss_topmost().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -639,6 +693,148 @@ impl Render for ComponentDemo {
                     )),
             );
 
+        let notifications: Vec<_> = self.notifications.items().to_vec();
+        let active_operations: Vec<_> = self.progress.active().to_vec();
+        let active_dialog = self.dialog;
+        let show_error_card = self.show_error_card;
+
+        let feedback = panel("demo-section-feedback")
+            .child(section_title(
+                "Feedback • notifications, nonblocking progress, error states and dialogs",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(theme.spacing.sm))
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-trigger-error",
+                            "Simulate worker error",
+                            self.feedback_fail_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notifications
+                                .push_failure(ServiceFailure::from_app_error(
+                                    AppError::WorkerUnavailable,
+                                    None,
+                                ));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-trigger-blocked",
+                            "Simulate delivery blocked",
+                            self.feedback_blocked_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notifications
+                                .push_failure(ServiceFailure::from_app_error(
+                                    AppError::DeliveryBlocked,
+                                    None,
+                                ));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-start-progress",
+                            "Start download",
+                            self.feedback_progress_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.progress.start(
+                                "Downloading Whisper Base",
+                                Some("Verifying checksum offline…"),
+                                ProgressMode::Determinate {
+                                    completed: 45,
+                                    total: 100,
+                                },
+                                true,
+                            );
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-open-dialog",
+                            "Open confirmation",
+                            self.feedback_dialog_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Destructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.dialog_return_focus = window.focused(cx);
+                            this.dialog = Some(
+                                DialogState::destructive(
+                                    "demo-confirm-dialog",
+                                    "Remove local model?",
+                                    "Removing this model deletes its local files. You can download it again later.",
+                                    "Remove",
+                                )
+                                .with_diagnostic(ServiceFailure::ModelDownloadFailed),
+                            );
+                            this.dialog_cancel_focus.focus(window);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .children(notifications.into_iter().map(|item| {
+                let id = item.id();
+                let banner_id = format!("demo-notification-{}", id.get());
+                let retry_action = item.retry_action();
+                let mut banner = NotificationBanner::new(theme, banner_id, item).on_dismiss(
+                    cx.listener(move |this, _, _, cx| {
+                        this.notifications.dismiss(id);
+                        cx.notify();
+                    }),
+                );
+                if retry_action.is_some() {
+                    banner = banner.on_retry(cx.listener(move |this, _, _, cx| {
+                        this.feedback_retries += 1;
+                        this.notifications.dismiss(id);
+                        cx.notify();
+                    }));
+                }
+                banner
+            }))
+            .children(active_operations.into_iter().map(|operation| {
+                let op_id = operation.id();
+                let progress_id = format!("demo-progress-{}", op_id.get());
+                ProgressIndicator::new(theme, progress_id, operation).on_cancel(cx.listener(
+                    move |this, _, _, cx| {
+                        this.progress.cancel(op_id);
+                        cx.notify();
+                    },
+                ))
+            }))
+            .when(show_error_card, |section| {
+                section.child(
+                    ErrorStateCard::new(
+                        theme,
+                        "demo-error-card",
+                        ServiceFailure::ModelDownloadFailed,
+                    )
+                    .on_retry(cx.listener(|this, _, _, cx| {
+                        this.feedback_retries += 1;
+                        this.show_error_card = false;
+                        cx.notify();
+                    }))
+                    .on_dismiss(cx.listener(|this, _, _, cx| {
+                        this.show_error_card = false;
+                        cx.notify();
+                    })),
+                )
+            });
+
         let click_count = if self.button_clicks == 0 {
             SharedString::new_static("No primary button clicks yet")
         } else if self.button_clicks == 1 {
@@ -654,6 +850,7 @@ impl Render for ComponentDemo {
         div()
             .id("voxa-component-demo")
             .debug_selector(|| "voxa-component-demo".to_owned())
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -687,6 +884,32 @@ impl Render for ComponentDemo {
             .child(toggles)
             .child(selectors)
             .child(messages)
+            .child(feedback)
+            .when_some(active_dialog, |root, state| {
+                root.child(
+                    ModalDialog::new(
+                        theme,
+                        state,
+                        self.dialog_confirm_focus.clone(),
+                        self.dialog_cancel_focus.clone(),
+                    )
+                    .on_confirm(cx.listener(|this, _, window, cx| {
+                        this.dialog_confirmations += 1;
+                        this.dialog = None;
+                        if let Some(focus) = this.dialog_return_focus.take() {
+                            focus.focus(window);
+                        }
+                        cx.notify();
+                    }))
+                    .on_cancel(cx.listener(|this, _, window, cx| {
+                        this.dialog = None;
+                        if let Some(focus) = this.dialog_return_focus.take() {
+                            focus.focus(window);
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
     }
 }
 
@@ -1003,6 +1226,123 @@ mod tests {
             }
             drop(owner);
         }
+    }
+
+    #[gpui::test]
+    fn demo_feedback_exercises_repeated_errors_progress_cancellation_and_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::feedback::ProgressUpdateOutcome;
+
+        let (view, mut visual) = open_demo(cx, 760., 1400.);
+
+        // Repeated worker errors deduplicate into one notification with a repeat badge.
+        let trigger_error = visual
+            .debug_bounds("demo-feedback-trigger-error")
+            .expect("trigger error button")
+            .center();
+        visual.simulate_click(trigger_error, Default::default());
+        visual.simulate_click(trigger_error, Default::default());
+        visual.update(|window, cx| {
+            let demo = view.read(cx);
+            assert_eq!(demo.notifications.len(), 1);
+            assert_eq!(demo.notifications.topmost().unwrap().occurrences(), 2);
+            let _ = window.draw(cx);
+        });
+        let first_id =
+            visual.update(|_, cx| view.read(cx).notifications.topmost().unwrap().id().get());
+        assert_eq!(first_id, 1);
+        assert!(visual.debug_bounds("demo-notification-1-count").is_some());
+        let retry = visual
+            .debug_bounds("demo-notification-1-retry")
+            .expect("retry button")
+            .center();
+        visual.simulate_click(retry, Default::default());
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert_eq!(demo.feedback_retries, 1);
+            assert!(demo.notifications.is_empty());
+        });
+
+        // DeliveryBlocked surfaces a warning with no automatic retry button.
+        let trigger_blocked = visual
+            .debug_bounds("demo-feedback-trigger-blocked")
+            .expect("trigger blocked button")
+            .center();
+        visual.simulate_click(trigger_blocked, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).notifications.len(), 1);
+            let _ = window.draw(cx);
+        });
+        let blocked_id =
+            visual.update(|_, cx| view.read(cx).notifications.topmost().unwrap().id().get());
+        assert_eq!(blocked_id, 2);
+        assert!(visual.debug_bounds("demo-notification-2-retry").is_none());
+        visual.update(|window, cx| {
+            assert!(view.update(cx, |demo, cx| demo.dismiss_active(window, cx)));
+        });
+        visual.update(|_, cx| assert!(view.read(cx).notifications.is_empty()));
+
+        // Start determinate download progress, cancel it, and confirm late errors are ignored.
+        let start_progress = visual
+            .debug_bounds("demo-feedback-start-progress")
+            .expect("start progress button")
+            .center();
+        visual.simulate_click(start_progress, Default::default());
+        let op_id = visual.update(|window, cx| {
+            let id = view.read(cx).progress.active()[0].id();
+            let _ = window.draw(cx);
+            id
+        });
+        assert_eq!(op_id.get(), 1);
+        let cancel_progress = visual
+            .debug_bounds("demo-progress-1-cancel")
+            .expect("cancel progress button")
+            .center();
+        visual.simulate_click(cancel_progress, Default::default());
+        visual.update(|_, cx| {
+            view.update(cx, |demo, _| {
+                assert!(demo.progress.is_empty());
+                assert_eq!(
+                    demo.progress.fail(
+                        op_id,
+                        ServiceFailure::ModelDownloadFailed,
+                        &mut demo.notifications,
+                    ),
+                    ProgressUpdateOutcome::IgnoredStale
+                );
+                assert!(demo.notifications.is_empty());
+            });
+        });
+
+        // Open confirmation dialog, dismiss with Escape, reopen and confirm with Enter.
+        let open_dialog = visual
+            .debug_bounds("demo-feedback-open-dialog")
+            .expect("open dialog button")
+            .center();
+        visual.simulate_click(open_dialog, Default::default());
+        visual.update(|window, cx| {
+            assert!(view.read(cx).dialog.is_some());
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("demo-confirm-dialog-card").is_some());
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert!(demo.dialog.is_none());
+            assert_eq!(demo.dialog_confirmations, 0);
+        });
+        visual.simulate_click(open_dialog, Default::default());
+        visual.update(|window, cx| {
+            view.update(cx, |demo, _| demo.dialog_confirm_focus.focus(window));
+            let _ = window.draw(cx);
+        });
+        visual.simulate_keystrokes("enter");
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert!(demo.dialog.is_none());
+            assert_eq!(demo.dialog_confirmations, 1);
+        });
     }
 
     #[gpui::test]
