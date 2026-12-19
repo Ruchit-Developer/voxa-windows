@@ -1,9 +1,11 @@
 use crate::demo::ComponentDemo;
 use crate::{
+    a11y::{AccessibilityNode, AccessibleRole, AccessibleState},
     bridge::{
         AppBridge, BridgeSubscription, CancelRecording, LoadSelectedModel, SelectModel,
         SetIdleUnloadMinutes, SetLiveTranscription, SnapshotUpdate, StartRecording, StopRecording,
     },
+    controls::{Button, ButtonVariant},
     feedback::{
         DialogState, ModalDialog, NotificationBanner, NotificationCenter, ProgressIndicator,
         ProgressMode, ProgressOperation, ProgressTracker, RetryAction, ServiceFailure,
@@ -11,8 +13,8 @@ use crate::{
     theme::{StyledText, Theme, ThemeAppearance},
 };
 use gpui::{
-    App, Context, Entity, FocusHandle, KeyBinding, Subscription, Window, actions, div, prelude::*,
-    px,
+    App, Context, Entity, FocusHandle, KeyBinding, MouseButton, Subscription, Window, actions, div,
+    prelude::*, px,
 };
 use voxa_core::{
     AppCommand, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
@@ -50,7 +52,28 @@ fn key_label(key: &str) -> String {
 #[action(namespace = voxa, no_json)]
 struct Navigate(usize);
 
-actions!(voxa, [CloseWindow, NextField, PreviousField, DismissActive]);
+actions!(
+    voxa,
+    [
+        CloseWindow,
+        NextField,
+        PreviousField,
+        DismissActive,
+        NextSection,
+        PreviousSection,
+        ToggleRegionFocus,
+    ]
+);
+
+const CORE_ACTION_LABELS: [&str; 7] = [
+    "Start",
+    "Stop",
+    "Cancel",
+    "Live transcription",
+    "Whisper base",
+    "Load model",
+    "Unload 5 min",
+];
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -58,6 +81,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", NextField, None),
         KeyBinding::new("shift-tab", PreviousField, None),
         KeyBinding::new("escape", DismissActive, None),
+        KeyBinding::new("cmd-]", NextSection, None),
+        KeyBinding::new("cmd-[", PreviousSection, None),
+        KeyBinding::new("f6", ToggleRegionFocus, None),
     ]);
     cx.bind_keys(
         SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
@@ -86,6 +112,9 @@ enum Connection {
 
 pub struct Dashboard {
     active: usize,
+    sidebar_cursor: usize,
+    sidebar_focus: [FocusHandle; SECTIONS.len()],
+    action_focus: [FocusHandle; CORE_ACTION_LABELS.len()],
     pages: [Page; SECTIONS.len()],
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -99,18 +128,34 @@ pub struct Dashboard {
     dialog_cancel_focus: FocusHandle,
     theme: Theme,
     _appearance_subscription: Subscription,
+    _focus_subscriptions: Vec<Subscription>,
     _subscription: Option<BridgeSubscription>,
 }
 
 impl Dashboard {
     pub fn new(bridge: AppBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pages = SECTIONS.map(|(_, _, labels)| {
+        let sidebar_focus = std::array::from_fn(|i| cx.focus_handle().tab_stop(i == 0));
+        let action_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let mut focus_subscriptions = Vec::new();
+        let pages: [Page; SECTIONS.len()] = std::array::from_fn(|page_index| {
+            let (_, _, labels) = SECTIONS[page_index];
             let fields: Vec<_> = labels
                 .iter()
-                .map(|label| Field {
-                    label,
-                    focus: cx.focus_handle().tab_stop(true),
-                    checked: false,
+                .map(|label| {
+                    let focus = cx.focus_handle().tab_stop(true);
+                    let remembered = focus.clone();
+                    focus_subscriptions.push(cx.on_focus(
+                        &focus,
+                        window,
+                        move |this: &mut Self, _, _| {
+                            this.pages[page_index].last_focus = remembered.clone();
+                        },
+                    ));
+                    Field {
+                        label,
+                        focus,
+                        checked: false,
+                    }
                 })
                 .collect();
             let last_focus = fields
@@ -156,6 +201,9 @@ impl Dashboard {
         });
         Self {
             active: 0,
+            sidebar_cursor: 0,
+            sidebar_focus,
+            action_focus,
             pages,
             demo,
             bridge,
@@ -169,6 +217,7 @@ impl Dashboard {
             dialog_cancel_focus,
             theme,
             _appearance_subscription: appearance_subscription,
+            _focus_subscriptions: focus_subscriptions,
             _subscription: Some(subscription),
         }
     }
@@ -176,6 +225,11 @@ impl Dashboard {
     #[cfg(test)]
     pub(crate) fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    #[cfg(test)]
+    pub(crate) fn demo_view(&self) -> &Entity<ComponentDemo> {
+        &self.demo
     }
 
     #[cfg(test)]
@@ -188,19 +242,118 @@ impl Dashboard {
         }
     }
 
-    fn navigate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // Sidebar buttons deliberately leave focus in the outgoing page.
-        if let Some(focus) = window.focused(cx) {
-            self.pages[self.active].last_focus = focus;
-        }
-        self.active = index;
-        if index == COMPONENTS_INDEX {
+    fn is_sidebar_focus(&self, focus: &FocusHandle) -> bool {
+        self.sidebar_focus.iter().any(|handle| handle == focus)
+    }
+
+    fn focus_sidebar_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_cursor = index;
+        self.sidebar_focus[index].focus(window);
+        cx.notify();
+    }
+
+    fn focus_active_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
         } else {
-            self.pages[index].last_focus.focus(window);
+            self.pages[self.active].last_focus.focus(window);
+        }
+    }
+
+    fn toggle_region_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_sidebar = window
+            .focused(cx)
+            .is_some_and(|focus| self.is_sidebar_focus(&focus));
+        if in_sidebar {
+            self.focus_active_content(window, cx);
+        } else {
+            if let Some(focus) = window.focused(cx) {
+                self.pages[self.active].last_focus = focus;
+            }
+            self.focus_sidebar_item(self.active, window, cx);
         }
         cx.notify();
+    }
+
+    fn navigate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Preserve outgoing page focus, but never overwrite it with a sidebar
+        // tab handle when navigating from the keyboard sidebar.
+        if let Some(focus) = window.focused(cx)
+            && !self.is_sidebar_focus(&focus)
+        {
+            self.pages[self.active].last_focus = focus;
+        }
+        self.active = index;
+        self.sidebar_cursor = index;
+        self.focus_active_content(window, cx);
+        cx.notify();
+    }
+
+    /// Accessibility metadata for the dashboard landmarks, sidebar tabs,
+    /// active section controls and core actions in logical reading order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn accessible_nodes(&self, cx: &App) -> Vec<AccessibilityNode> {
+        let mut nodes = Vec::new();
+        nodes.push(AccessibilityNode::new(
+            "voxa-sidebar",
+            AccessibleRole::Navigation,
+            "Sections",
+        ));
+        for (index, &(title, key, _)) in SECTIONS.iter().enumerate() {
+            nodes.push(
+                AccessibilityNode::new(title, AccessibleRole::Tab, title)
+                    .description(key_label(key))
+                    .state(AccessibleState {
+                        focusable: true,
+                        selected: Some(index == self.active),
+                        ..Default::default()
+                    })
+                    .tab_stop(index == self.sidebar_cursor),
+            );
+        }
+        nodes.push(AccessibilityNode::new(
+            "voxa-content",
+            AccessibleRole::Main,
+            SECTIONS[self.active].0,
+        ));
+        if self.active == COMPONENTS_INDEX {
+            nodes.extend(self.demo.read(cx).accessible_nodes());
+        } else {
+            for field in &self.pages[self.active].fields {
+                nodes.push(
+                    AccessibilityNode::new(field.label, AccessibleRole::Switch, field.label)
+                        .state(AccessibleState {
+                            focusable: true,
+                            checked: Some(field.checked),
+                            ..Default::default()
+                        })
+                        .tab_stop(true),
+                );
+            }
+            nodes.push(AccessibilityNode::new(
+                "core-status",
+                AccessibleRole::Region,
+                "Core status",
+            ));
+            let has_session = self
+                .snapshot
+                .and_then(|snapshot| snapshot.recording.session())
+                .is_some();
+            for (index, label) in CORE_ACTION_LABELS.iter().enumerate() {
+                let disabled = matches!(index, 1 | 2) && !has_session;
+                nodes.push(
+                    AccessibilityNode::new(*label, AccessibleRole::Button, *label)
+                        .state(AccessibleState {
+                            focusable: !disabled,
+                            disabled,
+                            ..Default::default()
+                        })
+                        .tab_stop(!disabled),
+                );
+            }
+        }
+        nodes
     }
 
     fn toggle(&mut self, page: usize, index: usize, cx: &mut Context<Self>) {
@@ -209,6 +362,8 @@ impl Dashboard {
         }
         let field = &mut self.pages[self.active].fields[index];
         field.checked = !field.checked;
+        let focus = field.focus.clone();
+        self.pages[self.active].last_focus = focus;
         cx.notify();
     }
 
@@ -345,27 +500,17 @@ fn model_label(model: ModelSelection) -> &'static str {
     }
 }
 
-fn action_button(
+fn core_action_button(
     label: &'static str,
     theme: Theme,
+    focus: FocusHandle,
+    disabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover = theme.palette.surface_hover;
-    div()
-        .id(label)
-        .debug_selector(move || label.to_owned())
-        .flex()
-        .items_center()
-        .rounded(px(theme.radii.control))
-        .border_1()
-        .border_color(theme.palette.border)
-        .px(px(theme.spacing.sm))
-        .py(px(theme.spacing.xs))
-        .text_token(theme.typography.label)
-        .text_color(theme.palette.text_primary)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .child(label)
+) -> Button {
+    Button::new(theme, label, label, focus)
+        .variant(ButtonVariant::Secondary)
+        .compact(true)
+        .disabled(disabled)
         .on_click(on_click)
 }
 
@@ -394,19 +539,36 @@ impl Render for Dashboard {
             )
             .children(SECTIONS.iter().enumerate().map(|(i, &(title, key, _))| {
                 let hover = theme.palette.sidebar_hover;
+                let focus_border = theme.palette.border_focus;
+                let focus_shadows = theme.focus_ring_shadows();
+                let is_tab_stop = i == self.sidebar_cursor;
+                let tab_focus = self.sidebar_focus[i].clone().tab_stop(is_tab_stop);
                 div()
                     .id(title)
                     .debug_selector(|| title.to_owned())
+                    .track_focus(&tab_focus)
+                    .tab_stop(is_tab_stop)
                     .flex()
                     .justify_between()
                     .items_center()
                     .rounded(px(theme.radii.control))
+                    .border_1()
+                    .border_color(if i == self.active {
+                        theme.palette.sidebar_selected
+                    } else {
+                        theme.palette.sidebar
+                    })
                     .px(px(theme.spacing.md))
                     .h(px(theme.layout.sidebar_item_height))
                     .text_token(theme.typography.label)
                     .text_color(theme.palette.text_primary)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
+                    .focus(move |style| {
+                        style
+                            .border_color(focus_border)
+                            .shadow(focus_shadows.clone())
+                    })
                     .when(i == self.active, |row| {
                         row.bg(theme.palette.sidebar_selected)
                             .text_color(theme.palette.text_accent)
@@ -417,7 +579,46 @@ impl Render for Dashboard {
                             .text_token(theme.typography.caption)
                             .child(key_label(key)),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            let key = &event.keystroke;
+                            if event.is_held || key.modifiers.modified() {
+                                return;
+                            }
+                            match key.key.as_str() {
+                                "down" => {
+                                    cx.stop_propagation();
+                                    this.focus_sidebar_item((i + 1) % SECTIONS.len(), window, cx);
+                                }
+                                "up" => {
+                                    cx.stop_propagation();
+                                    this.focus_sidebar_item(
+                                        (i + SECTIONS.len() - 1) % SECTIONS.len(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                "home" => {
+                                    cx.stop_propagation();
+                                    this.focus_sidebar_item(0, window, cx);
+                                }
+                                "end" => {
+                                    cx.stop_propagation();
+                                    this.focus_sidebar_item(SECTIONS.len() - 1, window, cx);
+                                }
+                                "enter" | "space" | "right" => {
+                                    cx.stop_propagation();
+                                    this.navigate(i, window, cx);
+                                }
+                                _ => {}
+                            }
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        if matches!(event, gpui::ClickEvent::Mouse(_)) {
+                            this.navigate(i, window, cx);
+                        }
+                    }))
             }));
         let active_session = self
             .snapshot
@@ -508,34 +709,42 @@ impl Render for Dashboard {
                     .flex()
                     .flex_wrap()
                     .gap(px(theme.spacing.sm))
-                    .child(action_button(
-                        "Start",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[0],
                         theme,
+                        self.action_focus[0].clone(),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::StartRecording, cx);
                         }),
                     ))
-                    .child(action_button(
-                        "Stop",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[1],
                         theme,
+                        self.action_focus[1].clone(),
+                        active_session.is_none(),
                         cx.listener(move |this, _, _, cx| {
                             if let Some(session) = active_session {
                                 this.dispatch(AppCommand::StopRecording(session), cx);
                             }
                         }),
                     ))
-                    .child(action_button(
-                        "Cancel",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[2],
                         theme,
+                        self.action_focus[2].clone(),
+                        active_session.is_none(),
                         cx.listener(move |this, _, _, cx| {
                             if let Some(session) = active_session {
                                 this.dispatch(AppCommand::CancelRecording(session), cx);
                             }
                         }),
                     ))
-                    .child(action_button(
-                        "Live transcription",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[3],
                         theme,
+                        self.action_focus[3].clone(),
+                        false,
                         cx.listener(move |this, _, _, cx| {
                             this.dispatch(
                                 AppCommand::SetLiveTranscription(!live_transcription),
@@ -543,23 +752,29 @@ impl Render for Dashboard {
                             );
                         }),
                     ))
-                    .child(action_button(
-                        "Whisper base",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[4],
                         theme,
+                        self.action_focus[4].clone(),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::SelectModel(ModelSelection::WhisperBase), cx);
                         }),
                     ))
-                    .child(action_button(
-                        "Load model",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[5],
                         theme,
+                        self.action_focus[5].clone(),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::LoadSelectedModel, cx);
                         }),
                     ))
-                    .child(action_button(
-                        "Unload 5 min",
+                    .child(core_action_button(
+                        CORE_ACTION_LABELS[6],
                         theme,
+                        self.action_focus[6].clone(),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.dispatch(AppCommand::SetIdleUnloadMinutes(Some(5)), cx);
                         }),
@@ -604,10 +819,13 @@ impl Render for Dashboard {
             .when(!demo_active, |panel| {
                 panel.children(page.fields.iter().enumerate().map(|(i, field)| {
                     let focus = theme.palette.border_focus;
+                    let focus_shadows = theme.focus_ring_shadows();
+                    let focus_for_click = field.focus.clone();
                     div()
                         .id(field.label)
                         .debug_selector(|| field.label.to_owned())
                         .track_focus(&field.focus)
+                        .tab_stop(true)
                         .flex()
                         .justify_between()
                         .items_center()
@@ -618,9 +836,16 @@ impl Render for Dashboard {
                         .border_color(theme.palette.border)
                         .text_token(theme.typography.label)
                         .text_color(theme.palette.text_primary)
-                        .focus(move |style| style.border_color(focus))
+                        .focus(move |style| style.border_color(focus).shadow(focus_shadows.clone()))
                         .child(field.label)
                         .child(if field.checked { "On" } else { "Off" })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, _| {
+                                focus_for_click.focus(window);
+                                this.pages[active].last_focus = focus_for_click.clone();
+                            }),
+                        )
                         // GPUI synthesizes a keyboard click on release, even if focus
                         // moved to another page during the press. Act once on key down.
                         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -629,6 +854,7 @@ impl Render for Dashboard {
                                 && !key.modifiers.modified()
                                 && matches!(key.key.as_str(), "space" | "enter")
                             {
+                                cx.stop_propagation();
                                 this.toggle(active, i, cx);
                             }
                         }))
@@ -654,6 +880,19 @@ impl Render for Dashboard {
             .on_action(
                 cx.listener(|this, _: &DismissActive, window, cx| this.dismiss_active(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &NextSection, window, cx| {
+                this.navigate((this.active + 1) % SECTIONS.len(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousSection, window, cx| {
+                this.navigate(
+                    (this.active + SECTIONS.len() - 1) % SECTIONS.len(),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRegionFocus, window, cx| {
+                this.toggle_region_focus(window, cx);
+            }))
             .on_action(cx.listener(|this, action: &Navigate, window, cx| {
                 this.navigate(action.0, window, cx)
             }))
@@ -1100,5 +1339,155 @@ mod tests {
         visual.update(|_, cx| {
             assert!(dashboard.read(cx).notifications.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn primary_navigation_and_core_actions_work_without_a_pointer(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (mut owner, bridge) = AppOwner::create();
+        let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
+
+        // Jump to the sidebar with F6, move with arrows/Home/End, and activate
+        // Recording purely from the keyboard.
+        cx.simulate_keystrokes("f6");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.sidebar_focus[0].is_focused(window));
+        });
+        cx.simulate_keystrokes("end");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.sidebar_focus[COMPONENTS_INDEX].is_focused(window));
+        });
+        cx.simulate_keystrokes("home down down down down down down down enter");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(SECTIONS[view.active].0, "Recording");
+            assert!(view.pages[view.active].fields[0].focus.is_focused(window));
+        });
+
+        // Toggle draft fields and tab through every enabled core action button
+        // while idle (skipping disabled Stop and Cancel), then wrap back to
+        // the sidebar.
+        cx.simulate_keystrokes("space tab space tab");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.pages[view.active].fields[0].checked);
+            assert!(view.pages[view.active].fields[1].checked);
+            assert!(view.action_focus[0].is_focused(window));
+        });
+        // Activate Start from the keyboard and confirm Stop/Cancel become
+        // enabled and focusable in tab order.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = dashboard.read(cx);
+            assert!(matches!(
+                view.snapshot.unwrap().recording,
+                RecordingState::Recording { .. }
+            ));
+            let nodes = view.accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let stop = nodes.iter().find(|node| node.id == "Stop").unwrap();
+            assert!(!stop.state.disabled && stop.tab_stop);
+        });
+        // Tab from Start -> Stop and activate Stop via Space.
+        cx.simulate_keystrokes("tab space");
+        assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(matches!(
+                dashboard.read(cx).snapshot.unwrap().recording,
+                RecordingState::Finalizing { .. }
+            ));
+        });
+
+        // Cycle sections with cmd-] and cmd-[ without touching a pointer.
+        cx.simulate_keystrokes("cmd-] cmd-[ cmd-[");
+        cx.update(|_, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Dictation");
+        });
+        cx.simulate_keystrokes("cmd-1 cmd-[");
+        cx.update(|_, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Components");
+        });
+        cx.simulate_keystrokes("cmd-]");
+        cx.update(|_, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Home");
+        });
+    }
+
+    #[gpui::test]
+    fn logical_tab_order_skips_disabled_actions_and_wraps_cleanly(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (_owner, bridge) = AppOwner::create();
+        let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
+
+        // On Settings (cmd-,), logical tab order while idle is:
+        // Sidebar (Settings) -> Sound cues -> Launch at login ->
+        // Start -> Live transcription -> Whisper base -> Load model -> Unload 5 min -> Sidebar.
+        cx.simulate_keystrokes("cmd-,");
+        let expected_sequence = [
+            "Sound cues",
+            "Launch at login",
+            "Start",
+            "Live transcription",
+            "Whisper base",
+            "Load model",
+            "Unload 5 min",
+            "Sidebar:Settings",
+            "Sound cues",
+        ];
+        for (step, expected) in expected_sequence.iter().enumerate() {
+            cx.update(|window, cx| {
+                let view = dashboard.read(cx);
+                let focused = match *expected {
+                    "Sound cues" => view.pages[view.active].fields[0].focus.is_focused(window),
+                    "Launch at login" => view.pages[view.active].fields[1].focus.is_focused(window),
+                    "Start" => view.action_focus[0].is_focused(window),
+                    "Live transcription" => view.action_focus[3].is_focused(window),
+                    "Whisper base" => view.action_focus[4].is_focused(window),
+                    "Load model" => view.action_focus[5].is_focused(window),
+                    "Unload 5 min" => view.action_focus[6].is_focused(window),
+                    "Sidebar:Settings" => view.sidebar_focus[view.active].is_focused(window),
+                    _ => unreachable!(),
+                };
+                assert!(focused, "step {step}: expected focus on {expected}");
+                // Disabled Stop and Cancel must never receive focus while idle.
+                assert!(!view.action_focus[1].is_focused(window));
+                assert!(!view.action_focus[2].is_focused(window));
+            });
+            if step + 1 < expected_sequence.len() {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+
+        // Shift+Tab reverses back to the sidebar and then Unload 5 min.
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.sidebar_focus[view.active].is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.action_focus[6].is_focused(window));
+        });
+
+        // Validate accessibility tree across representative pages.
+        for key in ["cmd-1", "cmd-8", "cmd-,", "cmd-shift-c"] {
+            cx.simulate_keystrokes(key);
+            cx.update(|_, cx| {
+                let nodes = dashboard.read(cx).accessible_nodes(cx);
+                assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|node| node.role == AccessibleRole::Navigation)
+                );
+                assert!(nodes.iter().any(|node| node.role == AccessibleRole::Main));
+            });
+        }
     }
 }

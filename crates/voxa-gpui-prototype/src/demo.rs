@@ -6,6 +6,7 @@
 //! both system appearances and is reachable from the sidebar as Components.
 
 use crate::{
+    a11y::{AccessibilityNode, AccessibleRole, AccessibleState},
     controls::{
         Button, ButtonVariant, Select, SelectOptionClick, TextField, TextFieldState, Toggle,
         ValidationMessage,
@@ -164,6 +165,145 @@ impl ComponentDemo {
     pub fn focus_initial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name_focus.focus(window);
         cx.notify();
+    }
+
+    /// Accessibility metadata for every control and message in visual order.
+    pub fn accessible_nodes(&self) -> Vec<AccessibilityNode> {
+        let active_state = AccessibleState {
+            focusable: true,
+            ..Default::default()
+        };
+        let disabled_state = AccessibleState {
+            disabled: true,
+            ..Default::default()
+        };
+        let busy_state = AccessibleState {
+            busy: true,
+            ..Default::default()
+        };
+        vec![
+            AccessibilityNode::new("demo-button-primary", AccessibleRole::Button, "Save")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new("demo-button-secondary", AccessibleRole::Button, "Cancel")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-button-destructive-disabled",
+                AccessibleRole::Button,
+                "Delete",
+            )
+            .state(disabled_state),
+            AccessibilityNode::new(
+                "demo-button-primary-busy",
+                AccessibleRole::Button,
+                "Saving…",
+            )
+            .state(busy_state),
+            AccessibilityNode::new("demo-field-name", AccessibleRole::TextField, "Display name")
+                .description("Focused editing works with keyboard and pointer.")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new("demo-field-email", AccessibleRole::TextField, "Email")
+                .description("Enter a valid email address.")
+                .state(AccessibleState {
+                    focusable: true,
+                    invalid: true,
+                    ..Default::default()
+                })
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-field-disabled",
+                AccessibleRole::TextField,
+                "Workspace",
+            )
+            .state(disabled_state),
+            AccessibilityNode::new("demo-field-busy", AccessibleRole::TextField, "Availability")
+                .state(busy_state),
+            AccessibilityNode::new(
+                "demo-toggle-live",
+                AccessibleRole::Switch,
+                "Live transcription",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                checked: Some(self.live_transcription),
+                ..Default::default()
+            })
+            .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-toggle-disabled",
+                AccessibleRole::Switch,
+                "Sound cues (disabled)",
+            )
+            .state(AccessibleState {
+                disabled: true,
+                checked: Some(self.disabled_toggle),
+                ..Default::default()
+            }),
+            AccessibilityNode::new("demo-toggle-busy", AccessibleRole::Switch, "Model sync").state(
+                AccessibleState {
+                    busy: true,
+                    checked: Some(self.busy_toggle),
+                    ..Default::default()
+                },
+            ),
+            AccessibilityNode::new(
+                "demo-select-model",
+                AccessibleRole::ComboBox,
+                "Speech model",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                expanded: Some(self.select_model_open),
+                ..Default::default()
+            })
+            .tab_stop(true),
+            AccessibilityNode::new("demo-select-invalid", AccessibleRole::ComboBox, "Language")
+                .description("Choose a language before importing.")
+                .state(AccessibleState {
+                    focusable: true,
+                    invalid: true,
+                    expanded: Some(self.select_invalid_open),
+                    ..Default::default()
+                })
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-select-disabled",
+                AccessibleRole::ComboBox,
+                "Output device (disabled)",
+            )
+            .state(AccessibleState {
+                disabled: true,
+                expanded: Some(false),
+                ..Default::default()
+            }),
+            AccessibilityNode::new(
+                "demo-select-busy",
+                AccessibleRole::ComboBox,
+                "Download source",
+            )
+            .state(AccessibleState {
+                busy: true,
+                expanded: Some(false),
+                ..Default::default()
+            }),
+            AccessibilityNode::new(
+                "demo-message-error",
+                AccessibleRole::Alert,
+                "Enter a valid email address.",
+            ),
+            AccessibilityNode::new(
+                "demo-message-warning",
+                AccessibleRole::Alert,
+                "Playback control is unsupported on this output device.",
+            ),
+            AccessibilityNode::new(
+                "demo-message-hint-secondary",
+                AccessibleRole::Status,
+                "Changes apply only to new recordings.",
+            ),
+        ]
     }
 }
 
@@ -1202,6 +1342,106 @@ mod tests {
             let demo = view.read(cx);
             assert!(demo.dialog.is_none());
             assert_eq!(demo.dialog_confirmations, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn component_demo_supports_pointer_free_tab_order_and_control_activation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let (_owner, bridge) = AppOwner::create();
+        let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
+        cx.simulate_keystrokes("cmd-shift-c");
+        cx.run_until_parked();
+
+        // Tab from initial name field through every remaining active control in
+        // visual order, skipping all disabled and busy controls.
+        let expected_from_name = [
+            "demo-field-name",
+            "demo-field-email",
+            "demo-toggle-live",
+            "demo-select-model",
+            "demo-select-invalid",
+        ];
+        for (step, expected) in expected_from_name.iter().enumerate() {
+            cx.update(|window, cx| {
+                let demo = dashboard.read(cx).demo_view().read(cx);
+                let focused = match *expected {
+                    "demo-field-name" => demo.name_focus.is_focused(window),
+                    "demo-field-email" => demo.email_focus.is_focused(window),
+                    "demo-toggle-live" => demo.toggle_live_focus.is_focused(window),
+                    "demo-select-model" => demo.select_model_focus.is_focused(window),
+                    "demo-select-invalid" => demo.select_invalid_focus.is_focused(window),
+                    _ => unreachable!(),
+                };
+                assert!(focused, "step {step}: expected focus on {expected}");
+                // Disabled and busy controls must never receive keyboard focus.
+                assert!(!demo.button_disabled_focus.is_focused(window));
+                assert!(!demo.button_busy_focus.is_focused(window));
+                assert!(!demo.disabled_field_focus.is_focused(window));
+                assert!(!demo.busy_field_focus.is_focused(window));
+                assert!(!demo.toggle_disabled_focus.is_focused(window));
+                assert!(!demo.toggle_busy_focus.is_focused(window));
+                assert!(!demo.select_disabled_focus.is_focused(window));
+                assert!(!demo.select_busy_focus.is_focused(window));
+            });
+            if step + 1 < expected_from_name.len() {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+
+        // Operate invalid select purely from the keyboard: open, end, reopen, home.
+        cx.simulate_keystrokes("space");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(demo.select_invalid_open);
+            let nodes = demo.accessible_nodes();
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let select = nodes
+                .iter()
+                .find(|node| node.id == "demo-select-invalid")
+                .unwrap();
+            assert_eq!(select.state.expanded, Some(true));
+        });
+        cx.simulate_keystrokes("end");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert_eq!(demo.select_invalid, Some(2));
+            assert!(!demo.select_invalid_open);
+        });
+        cx.simulate_keystrokes("enter home");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert_eq!(demo.select_invalid, Some(0));
+        });
+
+        // Reverse-tab back to the toggle and flip it via Space without a pointer.
+        cx.simulate_keystrokes("shift-tab shift-tab space");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(!demo.live_transcription);
+            let nodes = demo.accessible_nodes();
+            let toggle = nodes
+                .iter()
+                .find(|node| node.id == "demo-toggle-live")
+                .unwrap();
+            assert_eq!(toggle.state.checked, Some(false));
+        });
+
+        // Reverse-tab past fields to the primary button and activate with Enter.
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab enter");
+        cx.update(|window, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(demo.button_primary_focus.is_focused(window));
+            assert_eq!(demo.button_clicks, 1);
+            let nodes = demo.accessible_nodes();
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            // Privacy: typed field values must not appear in accessible names.
+            for node in &nodes {
+                assert!(!node.name.contains(demo.name.value()));
+                assert!(!node.name.contains(demo.email.value()));
+            }
         });
     }
 }
