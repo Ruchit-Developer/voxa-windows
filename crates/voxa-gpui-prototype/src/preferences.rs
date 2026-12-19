@@ -45,6 +45,7 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type AppearanceChangeListener = Rc<dyn Fn(ThemeAppearance, &mut Window, &mut App)>;
 type PreferencesChangeListener = Rc<dyn Fn(&GeneralPreferences, &mut Window, &mut App)>;
+type ClearHistoryListener = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// User-selectable color theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -785,6 +786,8 @@ pub struct GeneralPreferencesView {
     bridge: AppBridge,
     on_appearance_change: Option<AppearanceChangeListener>,
     on_preferences_change: Option<PreferencesChangeListener>,
+    on_clear_history: Option<ClearHistoryListener>,
+    history_entry_count: usize,
     appearance_open: bool,
     idle_unload_open: bool,
     history_days_open: bool,
@@ -801,6 +804,7 @@ pub struct GeneralPreferencesView {
     history_limit_focus: FocusHandle,
     apply_history_limit_focus: FocusHandle,
     history_days_focus: FocusHandle,
+    clear_history_focus: FocusHandle,
     launch_at_login_focus: FocusHandle,
     pause_media_focus: FocusHandle,
     duck_playback_focus: FocusHandle,
@@ -849,6 +853,7 @@ impl GeneralPreferencesView {
         let history_limit_focus = active_focus(cx);
         let apply_history_limit_focus = active_focus(cx);
         let history_days_focus = active_focus(cx);
+        let clear_history_focus = cx.focus_handle().tab_stop(false);
         let launch_at_login_focus = cx
             .focus_handle()
             .tab_stop(capabilities.launch_at_login.is_available());
@@ -869,6 +874,7 @@ impl GeneralPreferencesView {
             history_limit_focus.clone(),
             apply_history_limit_focus.clone(),
             history_days_focus.clone(),
+            clear_history_focus.clone(),
             launch_at_login_focus.clone(),
             pause_media_focus.clone(),
             duck_playback_focus.clone(),
@@ -893,6 +899,8 @@ impl GeneralPreferencesView {
             bridge,
             on_appearance_change: None,
             on_preferences_change: None,
+            on_clear_history: None,
+            history_entry_count: 0,
             appearance_open: false,
             idle_unload_open: false,
             history_days_open: false,
@@ -909,6 +917,7 @@ impl GeneralPreferencesView {
             history_limit_focus,
             apply_history_limit_focus,
             history_days_focus,
+            clear_history_focus,
             launch_at_login_focus,
             pause_media_focus,
             duck_playback_focus,
@@ -931,6 +940,18 @@ impl GeneralPreferencesView {
         self.on_preferences_change = Some(Rc::new(listener));
     }
 
+    pub fn set_on_clear_history(&mut self, listener: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_clear_history = Some(Rc::new(listener));
+    }
+
+    pub fn set_history_entry_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.history_entry_count != count {
+            self.history_entry_count = count;
+            cx.notify();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_history(&self) -> bool {
         self.preferences.save_history
     }
@@ -993,7 +1014,6 @@ impl GeneralPreferencesView {
         false
     }
 
-    #[cfg(test)]
     pub fn preferences(&self) -> &GeneralPreferences {
         &self.preferences
     }
@@ -1231,6 +1251,20 @@ impl GeneralPreferencesView {
                 ..Default::default()
             })
             .tab_stop(true),
+        );
+        let can_clear_history = self.history_entry_count > 0 && self.on_clear_history.is_some();
+        nodes.push(
+            AccessibilityNode::new(
+                "prefs-clear-history",
+                AccessibleRole::Button,
+                "Clear history",
+            )
+            .state(AccessibleState {
+                focusable: can_clear_history,
+                disabled: !can_clear_history,
+                ..Default::default()
+            })
+            .tab_stop(can_clear_history),
         );
 
         push_capability_toggle_node(
@@ -1535,6 +1569,23 @@ impl Render for GeneralPreferencesView {
             .child(live_toggle)
             .child(idle_unload_select);
 
+        let can_clear_history = self.history_entry_count > 0 && self.on_clear_history.is_some();
+        let on_clear_history = self.on_clear_history.clone();
+        let clear_history_button = Button::new(
+            theme,
+            "prefs-clear-history",
+            "Clear history",
+            self.clear_history_focus.clone(),
+        )
+        .variant(ButtonVariant::Destructive)
+        .compact(true)
+        .disabled(!can_clear_history)
+        .on_click(move |_, window, cx| {
+            if let Some(callback) = &on_clear_history {
+                callback(window, cx);
+            }
+        });
+
         let history_card = section_card(theme, "prefs-section-history", "Dictation history")
             .child(save_history_toggle)
             .child(save_raw_toggle)
@@ -1554,6 +1605,7 @@ impl Render for GeneralPreferencesView {
                 ))
             })
             .child(history_days_select)
+            .child(div().flex().child(clear_history_button))
             .child(ValidationMessage::hint(
                 theme,
                 "prefs-history-hint",
