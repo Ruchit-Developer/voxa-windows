@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
 #[cfg(any(feature = "parakeet", feature = "whisper"))]
 mod native;
 #[cfg(feature = "parakeet")]
@@ -28,6 +29,12 @@ mod parakeet;
 #[cfg(feature = "whisper")]
 mod whisper;
 
+pub use backend::{
+    BackendMatrixEntry, BackendSelectionPlan, CompiledBackends, DriverVersion, EngineKind,
+    GpuRuntimeProbe, MIN_CUDA_VERSION, MIN_METAL_VERSION, MIN_ROCM_VERSION, MIN_VULKAN_VERSION,
+    RuntimeProbeStatus, SkippedBackend, SystemRuntimeProbe, TargetOs, select_backend_plan,
+    supported_backends,
+};
 #[cfg(feature = "parakeet")]
 pub use parakeet::{PARAKEET_FILE, ParakeetEngine};
 #[cfg(any(feature = "parakeet", feature = "whisper"))]
@@ -40,8 +47,14 @@ pub use whisper::{WHISPER_BASE_FILE, WHISPER_SMALL_FILE, WhisperEngine};
 pub enum ComputeBackend {
     /// Portable CPU inference.
     Cpu,
-    /// Apple Metal GPU acceleration.
+    /// Apple Metal GPU acceleration (macOS).
     Metal,
+    /// NVIDIA CUDA GPU acceleration (Windows and Linux).
+    Cuda,
+    /// Cross-vendor Vulkan GPU acceleration (Windows and Linux).
+    Vulkan,
+    /// AMD ROCm / HIP GPU acceleration (Linux).
+    Rocm,
     /// A future or unrecognized backend reported by the native library.
     Other,
 }
@@ -49,27 +62,48 @@ pub enum ComputeBackend {
 impl ComputeBackend {
     /// Resolve the native library's backend name without exposing free-form
     /// native error strings.
-    #[cfg(any(feature = "parakeet", feature = "whisper"))]
-    pub(crate) fn from_native(name: &str) -> Self {
+    pub fn from_native(name: &str) -> Self {
         let normalized = name.trim().to_ascii_lowercase();
         if normalized == "cpu" || normalized.contains("cpu") {
             Self::Cpu
         } else if normalized == "metal" || normalized.starts_with("mtl") {
             // ggml names Metal backends after their device (for example MTL0).
             Self::Metal
+        } else if normalized == "cuda" || normalized.starts_with("cuda") {
+            // ggml names CUDA devices CUDA0, CUDA1, ...
+            Self::Cuda
+        } else if normalized == "vulkan"
+            || normalized.starts_with("vulkan")
+            || normalized.starts_with("vk")
+        {
+            // ggml names Vulkan devices Vulkan0 or VK0.
+            Self::Vulkan
+        } else if normalized == "rocm"
+            || normalized.starts_with("rocm")
+            || normalized.starts_with("hip")
+        {
+            // ggml names ROCm/HIP devices ROCm0 or HIP0.
+            Self::Rocm
         } else {
             Self::Other
         }
     }
 
     /// Resolve a registered device's vendor kind.
-    #[cfg(any(feature = "parakeet", feature = "whisper"))]
-    pub(crate) fn from_device_kind(kind: &str) -> Self {
+    pub fn from_device_kind(kind: &str) -> Self {
         match kind.trim().to_ascii_lowercase().as_str() {
             "cpu" => Self::Cpu,
             "metal" => Self::Metal,
+            "cuda" => Self::Cuda,
+            "vulkan" | "vk" => Self::Vulkan,
+            "rocm" | "hip" => Self::Rocm,
             _ => Self::Other,
         }
+    }
+
+    /// Whether this backend represents a GPU accelerator rather than CPU.
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Self::Metal | Self::Cuda | Self::Vulkan | Self::Rocm)
     }
 
     /// Stable lowercase name safe for diagnostics.
@@ -77,6 +111,9 @@ impl ComputeBackend {
         match self {
             Self::Cpu => "cpu",
             Self::Metal => "metal",
+            Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan",
+            Self::Rocm => "rocm",
             Self::Other => "other",
         }
     }

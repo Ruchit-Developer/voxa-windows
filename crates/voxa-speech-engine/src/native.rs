@@ -1,10 +1,11 @@
-//! Backend selection, Metal device choice and CPU fallback for native engines.
+//! Cross-OS backend selection, GPU device choice and CPU fallback for native engines.
 //!
-//! Both real engines load models through the same policy: prefer a registered,
-//! supported Metal device when the engine was built with its Metal feature,
-//! then retry with strict CPU inference if a Metal device fails to initialize.
-//! Backend registration is owned by the worker process and never depends on
-//! GPUI or desktop rendering.
+//! Both real engines load models through the same policy: evaluate the
+//! validated `(OS, Engine, Accelerator)` matrix from [`crate::backend`], probe
+//! driver availability passively without crashing on driverless machines, rank
+//! registered GPU devices per eligible backend, and retry with strict CPU
+//! inference if an accelerator fails to initialize. Backend registration is
+//! owned by the worker process and never depends on GPUI or desktop rendering.
 
 use std::path::Path;
 
@@ -13,10 +14,14 @@ use transcribe_cpp::{
     init_backends_default,
 };
 
-use crate::{BackendPreference, ComputeBackend, EngineError};
+use crate::{
+    BackendPreference, CompiledBackends, ComputeBackend, EngineError, EngineKind,
+    SystemRuntimeProbe, TargetOs, select_backend_plan,
+};
 
 /// Outcome of one native model load attempt. Only a backend initialization
-/// failure triggers the CPU retry; bad or missing model files fail directly.
+/// failure triggers the next candidate or CPU retry; bad or missing model files
+/// fail directly.
 enum LoadAttempt<T> {
     Loaded(T),
     BackendFailed,
@@ -46,6 +51,16 @@ impl Candidate {
     }
 }
 
+fn to_native_gpu_backend(backend: ComputeBackend) -> Option<Backend> {
+    match backend {
+        ComputeBackend::Metal => Some(Backend::Metal),
+        ComputeBackend::Cuda => Some(Backend::Cuda),
+        ComputeBackend::Vulkan => Some(Backend::Vulkan),
+        ComputeBackend::Rocm => Some(Backend::Rocm),
+        ComputeBackend::Cpu | ComputeBackend::Other => None,
+    }
+}
+
 /// Run attempts in order, retrying only when an accelerator backend fails to
 /// initialize. Kept generic over the attempt value so unit tests exercise the
 /// retry policy without native hardware.
@@ -64,45 +79,56 @@ fn run_attempts<T, C>(
 }
 
 /// Ordered backend candidates. CPU is always the final fallback, and a CPU
-/// preference or CPU-only build never initializes the Metal backend.
-fn candidates(preference: BackendPreference, metal_build: bool) -> Vec<Candidate> {
-    if preference == BackendPreference::Cpu || !metal_build {
+/// preference or CPU-only build never initializes any GPU runtime.
+fn candidates(
+    os: TargetOs,
+    engine: EngineKind,
+    preference: BackendPreference,
+    compiled: CompiledBackends,
+) -> Vec<Candidate> {
+    let plan = select_backend_plan(os, engine, preference, compiled, &SystemRuntimeProbe);
+    if plan.is_cpu_only() {
         return vec![Candidate::cpu()];
     }
     // Static builds treat this as a no-op; dynamic builds register their
     // provider modules before enumeration. It is safe and idempotent.
     let _ = init_backends_default();
-    if !backend_available(Backend::Metal) {
-        return vec![Candidate::cpu()];
-    }
-    let mut metal: Vec<Device> = devices()
-        .into_iter()
-        .filter(|device| {
-            device.kind.eq_ignore_ascii_case("metal")
-                && !matches!(device.device_type, DeviceType::Cpu | DeviceType::Accel)
-        })
-        .collect();
-    // Prefer dedicated GPUs and devices with more memory, then enumerate the
-    // remaining supported Metal devices. Exact selection fails rather than
-    // silently choosing another device, so a failed device can be retried in
-    // order before falling back to CPU.
-    metal.sort_by(|left, right| {
-        device_rank(right)
-            .cmp(&device_rank(left))
-            .then_with(|| right.memory_total.cmp(&left.memory_total))
-            .then_with(|| left.index.cmp(&right.index))
-    });
-    if metal.is_empty() {
-        return vec![Candidate::cpu()];
-    }
-    metal
-        .into_iter()
-        .map(|device| Candidate {
-            backend: Backend::Metal,
+    let registered = devices();
+    let mut out = Vec::new();
+
+    for gpu_backend in plan.candidates {
+        let Some(native_backend) = to_native_gpu_backend(gpu_backend) else {
+            continue;
+        };
+        if !backend_available(native_backend) {
+            continue;
+        }
+        let mut matching: Vec<Device> = registered
+            .iter()
+            .filter(|device| {
+                ComputeBackend::from_device_kind(&device.kind) == gpu_backend
+                    && !matches!(device.device_type, DeviceType::Cpu | DeviceType::Accel)
+            })
+            .cloned()
+            .collect();
+        // Prefer dedicated GPUs and devices with more memory, then enumerate
+        // remaining supported devices for this backend. Exact selection fails
+        // rather than silently choosing another device, so a failed device can
+        // be retried in order before falling back to the next backend or CPU.
+        matching.sort_by(|left, right| {
+            device_rank(right)
+                .cmp(&device_rank(left))
+                .then_with(|| right.memory_total.cmp(&left.memory_total))
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        out.extend(matching.into_iter().map(|device| Candidate {
+            backend: native_backend,
             device: Some(device),
-        })
-        .chain(std::iter::once(Candidate::cpu()))
-        .collect()
+        }));
+    }
+
+    out.push(Candidate::cpu());
+    out
 }
 
 fn device_rank(device: &Device) -> u8 {
@@ -119,11 +145,12 @@ fn device_rank(device: &Device) -> u8 {
 /// succeeded.
 pub(crate) fn load_with_fallback<T>(
     path: &Path,
+    engine: EngineKind,
     preference: BackendPreference,
-    metal_build: bool,
     mut open: impl FnMut(&Model, ComputeBackend) -> Result<T, EngineError>,
 ) -> Result<(T, ComputeBackend), EngineError> {
-    let choices = candidates(preference, metal_build);
+    let compiled = CompiledBackends::for_engine(engine);
+    let choices = candidates(TargetOs::current(), engine, preference, compiled);
     let loaded = run_attempts(choices, |candidate| {
         match Model::load_with(path, &candidate.options()) {
             Ok(model) => {
@@ -155,44 +182,83 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FakeCandidate {
-        Metal,
+        Cuda,
+        Vulkan,
         Cpu,
     }
 
     #[test]
-    fn accelerator_failure_retries_on_cpu() {
+    fn accelerator_failure_retries_next_gpu_then_cpu() {
         let attempts = run_attempts(
-            vec![FakeCandidate::Metal, FakeCandidate::Cpu],
+            vec![
+                FakeCandidate::Cuda,
+                FakeCandidate::Vulkan,
+                FakeCandidate::Cpu,
+            ],
             |candidate| match candidate {
-                FakeCandidate::Metal => LoadAttempt::BackendFailed,
+                FakeCandidate::Cuda => LoadAttempt::BackendFailed,
+                FakeCandidate::Vulkan => LoadAttempt::Loaded(FakeCandidate::Vulkan),
                 FakeCandidate::Cpu => LoadAttempt::Loaded(FakeCandidate::Cpu),
             },
         );
-        assert_eq!(attempts, Ok(FakeCandidate::Cpu));
+        assert_eq!(attempts, Ok(FakeCandidate::Vulkan));
+
+        let cpu_fallback = run_attempts(
+            vec![
+                FakeCandidate::Cuda,
+                FakeCandidate::Vulkan,
+                FakeCandidate::Cpu,
+            ],
+            |candidate| match candidate {
+                FakeCandidate::Cuda | FakeCandidate::Vulkan => LoadAttempt::BackendFailed,
+                FakeCandidate::Cpu => LoadAttempt::Loaded(FakeCandidate::Cpu),
+            },
+        );
+        assert_eq!(cpu_fallback, Ok(FakeCandidate::Cpu));
     }
 
     #[test]
     fn model_failure_does_not_retry_and_returns_unavailable() {
         let mut visited = Vec::new();
         let result: Result<(), EngineError> = run_attempts(
-            vec![FakeCandidate::Metal, FakeCandidate::Cpu],
+            vec![
+                FakeCandidate::Cuda,
+                FakeCandidate::Vulkan,
+                FakeCandidate::Cpu,
+            ],
             |candidate| {
                 visited.push(*candidate);
                 LoadAttempt::ModelUnavailable
             },
         );
         assert_eq!(result, Err(EngineError::ModelUnavailable));
-        assert_eq!(visited, vec![FakeCandidate::Metal]);
+        assert_eq!(visited, vec![FakeCandidate::Cuda]);
     }
 
     #[test]
-    fn cpu_preference_and_cpu_only_builds_never_try_metal() {
-        let cpu = candidates(BackendPreference::Cpu, true);
+    fn cpu_preference_and_cpu_only_builds_never_try_gpu() {
+        let all_gpu = CompiledBackends {
+            metal: true,
+            cuda: true,
+            vulkan: true,
+            rocm: true,
+        };
+        let cpu = candidates(
+            TargetOs::current(),
+            EngineKind::Whisper,
+            BackendPreference::Cpu,
+            all_gpu,
+        );
         assert_eq!(cpu.len(), 1);
         assert_eq!(cpu[0].backend, Backend::Cpu);
         assert!(cpu[0].device.is_none());
 
-        let cpu_only = candidates(BackendPreference::Auto, false);
+        let cpu_only = candidates(
+            TargetOs::current(),
+            EngineKind::Whisper,
+            BackendPreference::Auto,
+            CompiledBackends::default(),
+        );
         assert_eq!(cpu_only.len(), 1);
         assert_eq!(cpu_only[0].backend, Backend::Cpu);
         assert!(cpu_only[0].device.is_none());
@@ -205,13 +271,36 @@ mod tests {
         assert_eq!(ComputeBackend::from_native("metal"), ComputeBackend::Metal);
         assert_eq!(ComputeBackend::from_native("Metal "), ComputeBackend::Metal);
         assert_eq!(ComputeBackend::from_native("MTL0"), ComputeBackend::Metal);
-        assert_eq!(ComputeBackend::from_native("vulkan"), ComputeBackend::Other);
+        assert_eq!(ComputeBackend::from_native("CUDA0"), ComputeBackend::Cuda);
+        assert_eq!(
+            ComputeBackend::from_native("vulkan"),
+            ComputeBackend::Vulkan
+        );
+        assert_eq!(ComputeBackend::from_native("VK0"), ComputeBackend::Vulkan);
+        assert_eq!(ComputeBackend::from_native("ROCm0"), ComputeBackend::Rocm);
+        assert_eq!(ComputeBackend::from_native("HIP0"), ComputeBackend::Rocm);
+        assert_eq!(ComputeBackend::from_native("sycl"), ComputeBackend::Other);
         assert_eq!(
             ComputeBackend::from_device_kind("metal"),
             ComputeBackend::Metal
         );
+        assert_eq!(
+            ComputeBackend::from_device_kind("cuda"),
+            ComputeBackend::Cuda
+        );
+        assert_eq!(
+            ComputeBackend::from_device_kind("vulkan"),
+            ComputeBackend::Vulkan
+        );
+        assert_eq!(
+            ComputeBackend::from_device_kind("rocm"),
+            ComputeBackend::Rocm
+        );
         assert_eq!(ComputeBackend::from_device_kind("cpu"), ComputeBackend::Cpu);
         assert_eq!(ComputeBackend::Cpu.as_str(), "cpu");
         assert_eq!(ComputeBackend::Metal.as_str(), "metal");
+        assert_eq!(ComputeBackend::Cuda.as_str(), "cuda");
+        assert_eq!(ComputeBackend::Vulkan.as_str(), "vulkan");
+        assert_eq!(ComputeBackend::Rocm.as_str(), "rocm");
     }
 }

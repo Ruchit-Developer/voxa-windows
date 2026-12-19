@@ -20,9 +20,9 @@ use sha2::{Digest, Sha256};
 use transcribe_cpp::{CancelToken, RunOptions, Session};
 
 use crate::{
-    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineLifecycle, EngineModel,
-    LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ,
-    SpeechEngine, Transcription, TranscriptionRequest, native,
+    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineKind, EngineLifecycle,
+    EngineModel, LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview,
+    SAMPLE_RATE_HZ, SpeechEngine, Transcription, TranscriptionRequest, native,
 };
 
 /// File name of the Whisper Base weights inside the configured models directory.
@@ -83,7 +83,8 @@ impl WhisperEngine {
         }
     }
 
-    /// Select whether Metal is preferred with CPU fallback or CPU is required.
+    /// Select whether a validated GPU accelerator is preferred with CPU fallback
+    /// or strict CPU inference is required.
     pub fn with_backend_preference(mut self, preference: BackendPreference) -> Self {
         self.backend_preference = preference;
         self
@@ -148,8 +149,7 @@ impl WhisperEngine {
         preference: BackendPreference,
     ) -> Result<(LoadedModel, ComputeBackend), EngineError> {
         Self::verify(kind, path)?;
-        let metal_build = cfg!(feature = "whisper-metal");
-        native::load_with_fallback(path, preference, metal_build, |model, _backend| {
+        native::load_with_fallback(path, EngineKind::Whisper, preference, |model, _backend| {
             let capabilities = model
                 .capabilities()
                 .map_err(|_| EngineError::ModelUnavailable)?;
