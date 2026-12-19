@@ -28,9 +28,9 @@ use sha2::{Digest, Sha256};
 use transcribe_cpp::{CancelToken, Model, RunOptions, StreamOptions};
 
 use crate::{
-    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineLifecycle, EngineModel,
-    LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview, SAMPLE_RATE_HZ,
-    SpeechEngine, Transcription, TranscriptionRequest, native,
+    BackendPreference, CHANNELS, ComputeBackend, EngineError, EngineKind, EngineLifecycle,
+    EngineModel, LanguageHint, LanguageSupport, ModelCapabilities, ModelMetadata, Preview,
+    SAMPLE_RATE_HZ, SpeechEngine, Transcription, TranscriptionRequest, native,
 };
 
 /// File name of the Parakeet Unified English weights inside the models directory.
@@ -292,7 +292,8 @@ impl ParakeetEngine {
         }
     }
 
-    /// Select whether Metal is preferred with CPU fallback or CPU is required.
+    /// Select whether a validated GPU accelerator is preferred with CPU fallback
+    /// or strict CPU inference is required.
     pub fn with_backend_preference(mut self, preference: BackendPreference) -> Self {
         self.backend_preference = preference;
         self
@@ -354,8 +355,7 @@ impl ParakeetEngine {
         preference: BackendPreference,
     ) -> Result<(LoadedParakeet, ComputeBackend), EngineError> {
         Self::verify(kind, path)?;
-        let metal_build = cfg!(feature = "parakeet-metal");
-        native::load_with_fallback(path, preference, metal_build, |model, _backend| {
+        native::load_with_fallback(path, EngineKind::Parakeet, preference, |model, _backend| {
             let capabilities = model
                 .capabilities()
                 .map_err(|_| EngineError::ModelUnavailable)?;

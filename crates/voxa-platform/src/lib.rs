@@ -9,6 +9,7 @@ pub mod insertion;
 pub mod media;
 pub mod permissions;
 pub mod playback;
+pub mod shortcuts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
@@ -41,7 +42,7 @@ pub trait Permissions {
     fn request_permission(&mut self, permission: Permission) -> Result<(), Unavailable>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shortcut {
     HoldToTalk,
     ToggleRecording,

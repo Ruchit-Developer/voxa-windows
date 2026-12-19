@@ -13,6 +13,7 @@ pub mod native;
 #[cfg(any(target_os = "windows", test))]
 pub mod paste;
 pub mod platform;
+pub mod shortcuts;
 
 pub use capabilities::{
     ALL_CAPABILITIES, CapabilityStatus, SessionSnapshot, capability_report, desktop,
@@ -27,4 +28,11 @@ pub use paste::WindowsPaste;
 pub use platform::{
     LiveWindowsProbe, SessionProbe, WindowsClipboardLease, WindowsPlatform,
     WindowsShortcutRegistration,
+};
+#[cfg(target_os = "windows")]
+pub use shortcuts::Win32HotKeyOps;
+pub use shortcuts::{
+    ERROR_HOTKEY_ALREADY_REGISTERED, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    WindowsHotKeyOps, WindowsHotKeyToken, WindowsShortcutBackend, WindowsShortcutController,
+    windows_modifiers, windows_virtual_key,
 };

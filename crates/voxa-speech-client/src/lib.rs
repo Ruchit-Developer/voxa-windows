@@ -35,8 +35,10 @@ use voxa_speech_protocol::{
 use voxa_speech_transport as transport;
 
 pub mod import;
+pub mod locator;
 mod supervisor;
 pub use import::SpeechImportBackend;
+pub use locator::{InstallLayout, LocatedWorker, WorkerLocator, WorkerLocatorError, locate_worker};
 pub use supervisor::{SupervisorState, SupervisorStatus, WorkerFailureKind, WorkerSupervisor};
 
 /// Maximum number of unexpected events retained for callers to inspect.

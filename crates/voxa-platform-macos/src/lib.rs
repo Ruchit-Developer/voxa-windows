@@ -11,6 +11,7 @@ pub mod media;
 mod objc;
 pub mod platform;
 pub mod playback;
+pub mod shortcuts;
 
 pub use clipboard::{MacOsClipboard, MacOsClipboardLease};
 pub use lifecycle::{
@@ -18,6 +19,11 @@ pub use lifecycle::{
     LifecycleObserver, MacOsBootstrap, MacOsPlatformServices,
 };
 pub use platform::{MacOsPlatform, MacOsShortcutRegistration, ShortcutBinding};
+pub use shortcuts::{
+    CarbonHotKeyHandle, CarbonHotKeyOps, EVENT_HOTKEY_EXISTS_ERR, HotKeyEdgeCallback,
+    LiveCarbonOps, MacOsCarbonEventHandler, MacOsShortcutBackend, MacOsShortcutManager,
+    macos_key_code, macos_modifiers,
+};
 
 use std::ffi::c_void;
 use std::ptr::NonNull;

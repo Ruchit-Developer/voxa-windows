@@ -13,6 +13,7 @@ pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+pub const WM_HOTKEY: u32 = 0x0312;
 pub const WM_APP: u32 = 0x8000;
 
 /// Application-private wakeup message posted across threads via `PostMessageW`.
@@ -56,23 +57,41 @@ impl RawMessage {
 /// Typed representation of the Win32 messages Voxa handles for app lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMessage {
-    ActivateApp { active: bool, other_thread_id: u32 },
+    ActivateApp {
+        active: bool,
+        other_thread_id: u32,
+    },
     PowerSuspend,
-    PowerResume { automatic: bool },
+    PowerResume {
+        automatic: bool,
+    },
     SessionLock,
     SessionUnlock,
-    SessionConnect { remote: bool },
-    SessionDisconnect { remote: bool },
+    SessionConnect {
+        remote: bool,
+    },
+    SessionDisconnect {
+        remote: bool,
+    },
     SessionLogon,
     SessionLogoff,
     QueryEndSession,
-    EndSession { ending: bool },
+    EndSession {
+        ending: bool,
+    },
     Close,
     Destroy,
     NcDestroy,
     Wakeup,
     Shutdown,
-    Unhandled { msg: u32 },
+    HotKey {
+        id: i32,
+        modifiers: u16,
+        virtual_key: u16,
+    },
+    Unhandled {
+        msg: u32,
+    },
 }
 
 /// How the native `WndProc` should complete a dispatched message.
@@ -131,6 +150,11 @@ pub const fn decode_message(raw: RawMessage) -> WindowMessage {
         WM_NCDESTROY => WindowMessage::NcDestroy,
         WM_VOXA_WAKEUP => WindowMessage::Wakeup,
         WM_VOXA_SHUTDOWN => WindowMessage::Shutdown,
+        WM_HOTKEY => WindowMessage::HotKey {
+            id: raw.wparam as i32,
+            modifiers: (raw.lparam as usize & 0xFFFF) as u16,
+            virtual_key: ((raw.lparam as usize >> 16) & 0xFFFF) as u16,
+        },
         _ => WindowMessage::Unhandled { msg: raw.msg },
     }
 }
