@@ -13,3 +13,6 @@ path = "src/lib.rs"
 voxa-core = { workspace = true }
 voxa-speech-protocol.workspace = true
 voxa-speech-transport.workspace = true
+
+[dev-dependencies]
+voxa-audio = { workspace = true }

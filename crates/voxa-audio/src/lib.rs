@@ -57,6 +57,9 @@ pub use devices::{
     InputSelector, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES, MAX_INPUT_DEVICES, TestInputDevices,
 };
 
+pub mod import;
+pub use import::NormalizedAudioFile;
+
 mod meter;
 pub use meter::{
     CLIPPING_SAMPLE_THRESHOLD, DEFAULT_METER_INTERVAL, DEFAULT_WAVEFORM_BINS, InputMeter,

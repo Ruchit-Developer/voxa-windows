@@ -4,6 +4,7 @@ mod command;
 pub mod delivery;
 pub mod dispatch;
 mod event;
+pub mod import;
 pub mod lifecycle;
 pub mod overlay;
 pub mod preview;
@@ -17,6 +18,12 @@ pub mod trigger;
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
 pub use event::{AppEvent, InputChange};
+pub use import::{
+    IMPORT_AUDIO_CHUNK_SAMPLES, ImportAudioChunk, ImportAudioInfo, ImportAudioSource,
+    ImportBackend, ImportBackendError, ImportBackendEvent, ImportBackendRequest, ImportError,
+    ImportEvent, ImportId, ImportProgress, ImportRequest, ImportWorkflow, ImportedTranscript,
+    TranscriptExportFormat,
+};
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
 pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
 pub use protection::{BlockedDelivery, DeliveryAccess, PreviewAccess, ProtectionPolicy};
