@@ -7,6 +7,7 @@
 
 pub mod insertion;
 pub mod permissions;
+pub mod playback;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
@@ -94,6 +95,7 @@ pub enum Capability {
     LocalClipboardLease,
     PermissionSettings,
     LaunchAtLogin,
+    PlaybackVolume,
 }
 
 /// Actions for the UI to offer. A fallback never performs an action on its own.
@@ -106,6 +108,7 @@ pub enum Fallback {
     SelectTextManually,
     OpenSystemSettingsManually,
     LaunchManually,
+    AdjustPlaybackManually,
     Retry,
 }
 
@@ -123,6 +126,7 @@ impl Capability {
                 }
                 Self::PermissionSettings => Fallback::OpenSystemSettingsManually,
                 Self::LaunchAtLogin => Fallback::LaunchManually,
+                Self::PlaybackVolume => Fallback::AdjustPlaybackManually,
             },
         }
     }
