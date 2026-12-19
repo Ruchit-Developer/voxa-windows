@@ -373,7 +373,7 @@ impl ImportWorkflow {
     /// `begin_audio` sends cooperative cancellation. Cancellation checked before
     /// a step or reported by the backend clears the attempt and returns
     /// [`ImportError::Cancelled`].
-    pub fn import<S: ImportAudioSource, B: ImportBackend>(
+    pub fn import<S: ImportAudioSource + ?Sized, B: ImportBackend + ?Sized>(
         &mut self,
         source: &mut S,
         backend: &mut B,
@@ -415,7 +415,7 @@ impl ImportWorkflow {
         result
     }
 
-    fn drive<S: ImportAudioSource, B: ImportBackend>(
+    fn drive<S: ImportAudioSource + ?Sized, B: ImportBackend + ?Sized>(
         &mut self,
         import: ImportId,
         info: ImportAudioInfo,
