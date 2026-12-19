@@ -15,6 +15,7 @@ pub mod overlay;
 pub mod preview;
 pub mod protection;
 pub mod recovery;
+pub mod shortcuts;
 pub mod snapshot;
 mod state;
 pub mod transcript;
