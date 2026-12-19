@@ -17,9 +17,21 @@ transcribe-cpp = { workspace = true, optional = true }
 default = []
 # Real Parakeet streaming inference through transcribe.cpp (CPU path).
 parakeet = ["dep:transcribe-cpp", "dep:sha2"]
-# Parakeet inference with the Metal backend enabled where supported.
+# Parakeet inference with the Metal backend enabled (macOS).
 parakeet-metal = ["parakeet", "transcribe-cpp/metal"]
+# Parakeet inference with CUDA acceleration (Windows and Linux NVIDIA GPUs).
+parakeet-cuda = ["parakeet", "transcribe-cpp/cuda"]
+# Parakeet inference with Vulkan acceleration (Windows and Linux GPUs).
+parakeet-vulkan = ["parakeet", "transcribe-cpp/vulkan"]
+# Parakeet inference with ROCm / HIP acceleration (Linux AMD GPUs).
+parakeet-rocm = ["parakeet", "transcribe-cpp/rocm"]
 # Real Whisper inference through transcribe.cpp (CPU path).
 whisper = ["dep:transcribe-cpp", "dep:sha2"]
-# Whisper inference with the Metal backend enabled where supported.
+# Whisper inference with the Metal backend enabled (macOS).
 whisper-metal = ["whisper", "transcribe-cpp/metal"]
+# Whisper inference with CUDA acceleration (Windows and Linux NVIDIA GPUs).
+whisper-cuda = ["whisper", "transcribe-cpp/cuda"]
+# Whisper inference with Vulkan acceleration (Windows and Linux GPUs).
+whisper-vulkan = ["whisper", "transcribe-cpp/vulkan"]
+# Whisper inference with ROCm / HIP acceleration (Linux AMD GPUs).
+whisper-rocm = ["whisper", "transcribe-cpp/rocm"]
