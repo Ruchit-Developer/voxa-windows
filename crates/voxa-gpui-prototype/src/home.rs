@@ -20,7 +20,9 @@ use gpui::{
     px,
 };
 use std::{fmt, rc::Rc};
-use voxa_core::{AppCommand, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot};
+use voxa_core::{
+    AppCommand, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
+};
 
 type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -808,7 +810,9 @@ impl HomeView {
         entry: Option<RecentDictation>,
         cx: &mut Context<Self>,
     ) {
-        self.state.activity.record_dictation(words, duration_seconds);
+        self.state
+            .activity
+            .record_dictation(words, duration_seconds);
         if self.state.history_enabled
             && let Some(item) = entry
         {
@@ -818,11 +822,7 @@ impl HomeView {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_recent_dictations(
-        &mut self,
-        entries: Vec<RecentDictation>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_recent_dictations(&mut self, entries: Vec<RecentDictation>, cx: &mut Context<Self>) {
         if self.state.recent_dictations != entries {
             self.state.recent_dictations = entries;
             cx.notify();
@@ -847,12 +847,20 @@ impl HomeView {
         let status = self.state.recording_status();
         let has_session = self.state.active_session().is_some();
         let mut nodes = vec![
-            AccessibilityNode::new("home-status-card", AccessibleRole::Region, "Recording status"),
-            AccessibilityNode::new("home-recording-status", AccessibleRole::Status, status.badge)
-                .description(format!(
-                    "{} • {} • {}",
-                    status.recording_label, status.worker_label, status.model_label
-                )),
+            AccessibilityNode::new(
+                "home-status-card",
+                AccessibleRole::Region,
+                "Recording status",
+            ),
+            AccessibilityNode::new(
+                "home-recording-status",
+                AccessibleRole::Status,
+                status.badge,
+            )
+            .description(format!(
+                "{} • {} • {}",
+                status.recording_label, status.worker_label, status.model_label
+            )),
             AccessibilityNode::new("home-start-recording", AccessibleRole::Button, "Start")
                 .state(AccessibleState {
                     focusable: true,
@@ -873,7 +881,11 @@ impl HomeView {
                     ..Default::default()
                 })
                 .tab_stop(has_session),
-            AccessibilityNode::new("home-setup-card", AccessibleRole::Region, "Setup and device"),
+            AccessibilityNode::new(
+                "home-setup-card",
+                AccessibleRole::Region,
+                "Setup and device",
+            ),
             AccessibilityNode::new("home-shortcut-row", AccessibleRole::Status, "Shortcut")
                 .description(format!(
                     "{} ({})",
@@ -886,26 +898,38 @@ impl HomeView {
                     self.state.microphone.display_name(),
                     self.state.microphone.status.label()
                 )),
-            AccessibilityNode::new("home-open-settings", AccessibleRole::Button, "Open settings")
-                .state(AccessibleState {
-                    focusable: true,
-                    ..Default::default()
-                })
-                .tab_stop(true),
-            AccessibilityNode::new("home-activity-card", AccessibleRole::Region, "Activity totals")
-                .description(format!(
-                    "{} words, {} dictations, {} minutes, {} words per minute",
-                    self.state.activity.formatted_words(),
-                    self.state.activity.formatted_dictations(),
-                    self.state.activity.formatted_minutes(),
-                    self.state.activity.formatted_wpm()
-                )),
-            AccessibilityNode::new("home-view-insights", AccessibleRole::Button, "View insights")
-                .state(AccessibleState {
-                    focusable: true,
-                    ..Default::default()
-                })
-                .tab_stop(true),
+            AccessibilityNode::new(
+                "home-open-settings",
+                AccessibleRole::Button,
+                "Open settings",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                ..Default::default()
+            })
+            .tab_stop(true),
+            AccessibilityNode::new(
+                "home-activity-card",
+                AccessibleRole::Region,
+                "Activity totals",
+            )
+            .description(format!(
+                "{} words, {} dictations, {} minutes, {} words per minute",
+                self.state.activity.formatted_words(),
+                self.state.activity.formatted_dictations(),
+                self.state.activity.formatted_minutes(),
+                self.state.activity.formatted_wpm()
+            )),
+            AccessibilityNode::new(
+                "home-view-insights",
+                AccessibleRole::Button,
+                "View insights",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                ..Default::default()
+            })
+            .tab_stop(true),
             AccessibilityNode::new(
                 "home-open-dictionary",
                 AccessibleRole::Button,
@@ -1075,15 +1099,20 @@ impl Render for HomeView {
                         })),
                     )
                     .child(
-                        Button::new(theme, "home-stop-recording", "Stop", self.stop_focus.clone())
-                            .variant(ButtonVariant::Secondary)
-                            .compact(true)
-                            .disabled(active_session.is_none())
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(session) = active_session {
-                                    this.dispatch(AppCommand::StopRecording(session));
-                                }
-                            })),
+                        Button::new(
+                            theme,
+                            "home-stop-recording",
+                            "Stop",
+                            self.stop_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .compact(true)
+                        .disabled(active_session.is_none())
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(session) = active_session {
+                                this.dispatch(AppCommand::StopRecording(session));
+                            }
+                        })),
                     )
                     .child(
                         Button::new(
@@ -1133,25 +1162,21 @@ impl Render for HomeView {
                 None,
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(theme.spacing.sm))
-                    .child(
-                        Button::new(
-                            theme,
-                            "home-open-settings",
-                            "Open settings",
-                            self.open_settings_focus.clone(),
-                        )
-                        .variant(ButtonVariant::Secondary)
-                        .compact(true)
-                        .on_click(move |_, window, cx| {
-                            if let Some(callback) = &on_open_settings {
-                                callback(window, cx);
-                            }
-                        }),
-                    ),
+                div().flex().flex_wrap().gap(px(theme.spacing.sm)).child(
+                    Button::new(
+                        theme,
+                        "home-open-settings",
+                        "Open settings",
+                        self.open_settings_focus.clone(),
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .compact(true)
+                    .on_click(move |_, window, cx| {
+                        if let Some(callback) = &on_open_settings {
+                            callback(window, cx);
+                        }
+                    }),
+                ),
             );
 
         let activity = self.state.activity;
@@ -1416,7 +1441,13 @@ mod tests {
                     },
                     |window, cx| {
                         cx.new(|cx| {
-                            HomeView::new(Theme::for_window(window), bridge, initial_state, window, cx)
+                            HomeView::new(
+                                Theme::for_window(window),
+                                bridge,
+                                initial_state,
+                                window,
+                                cx,
+                            )
                         })
                     },
                 )
@@ -1543,17 +1574,17 @@ mod tests {
             assert_eq!(status.badge, "Recording");
             assert_eq!(status.tone, StatusTone::Active);
             assert!(status.recording_label.starts_with("Recording #"));
-            assert_eq!(crate::a11y::validate_nodes(&home.accessible_nodes()), Ok(()));
+            assert_eq!(
+                crate::a11y::validate_nodes(&home.accessible_nodes()),
+                Ok(())
+            );
             let _ = window.draw(cx);
         });
 
         // Stop -> Finalizing -> Inferring -> Idle (delivered).
         let session = visual.update(|_, cx| view.read(cx).state().active_session().unwrap());
         visual.update(|_, cx| {
-            let _ = view
-                .read(cx)
-                .bridge
-                .dispatch_action(StopRecording(session));
+            let _ = view.read(cx).bridge.dispatch_action(StopRecording(session));
         });
         assert_eq!(owner.dispatch_next().unwrap(), Ok(()));
         visual.run_until_parked();
@@ -1632,8 +1663,9 @@ mod tests {
         assert!(visual.debug_bounds("home-recent-entry-1").is_some());
 
         // Disconnect owner and verify live disconnected status.
-        let _ = view
-            .read_with(&visual, |home, _| home.bridge.dispatch_action(StartRecording));
+        let _ = view.read_with(&visual, |home, _| {
+            home.bridge.dispatch_action(StartRecording)
+        });
         drop(owner);
         visual.run_until_parked();
         visual.update(|_, cx| {

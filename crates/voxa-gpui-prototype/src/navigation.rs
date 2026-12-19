@@ -10,6 +10,7 @@ use crate::{
         DialogState, ModalDialog, NotificationBanner, NotificationCenter, ProgressIndicator,
         ProgressMode, ProgressOperation, ProgressTracker, RetryAction, ServiceFailure,
     },
+    history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     theme::{StyledText, Theme, ThemeAppearance},
@@ -24,7 +25,7 @@ use voxa_core::{
 
 // Match the View and application menus in src/mac.m. The prototype owns
 // disposable form drafts only, with no connection to live preferences.
-const SECTIONS: [(&str, &str, &[&str]); 13] = [
+const SECTIONS: [(&str, &str, &[&str]); 14] = [
     ("Home", "1", &[]),
     ("Insights", "2", &[]),
     ("Dictionary", "3", &[]),
@@ -37,6 +38,7 @@ const SECTIONS: [(&str, &str, &[&str]); 13] = [
     ("Output", "0", &[]),
     ("Meetings", "j", &[]),
     ("Settings", ",", &[]),
+    ("History", "shift-h", &[]),
     ("Components", "shift-c", &[]),
 ];
 
@@ -44,6 +46,7 @@ const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
 const SETTINGS_INDEX: usize = 11;
+const HISTORY_INDEX: usize = 12;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
 
 fn key_label(key: &str) -> String {
@@ -123,6 +126,7 @@ pub struct Dashboard {
     action_focus: [FocusHandle; CORE_ACTION_LABELS.len()],
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
+    history: Entity<HistoryView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -213,6 +217,9 @@ impl Dashboard {
                             .home
                             .update(cx, |home, cx| home.set_theme(theme, cx));
                         dashboard
+                            .history
+                            .update(cx, |history, cx| history.set_theme(theme, cx));
+                        dashboard
                             .demo
                             .update(cx, |demo, cx| demo.set_theme(theme, cx));
                         cx.notify();
@@ -221,18 +228,71 @@ impl Dashboard {
             });
         });
         let theme = Theme::from_appearance(preferences.read(cx).resolved_appearance());
+        let initial_prefs = preferences.read(cx).preferences().clone();
         let initial_home_state = HomeState {
-            history_enabled: preferences.read(cx).save_history(),
+            history_enabled: initial_prefs.save_history,
             automatic_paste: capabilities.automatic_paste,
             ..Default::default()
         };
-        let home = cx.new(|cx| HomeView::new(theme, bridge.clone(), initial_home_state, window, cx));
+        let home =
+            cx.new(|cx| HomeView::new(theme, bridge.clone(), initial_home_state, window, cx));
+        let initial_history_state =
+            HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
+        let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
         let weak_home = home.downgrade();
+        let weak_history = history.downgrade();
+        let weak_prefs_for_count = preferences.downgrade();
+        let weak_dashboard_for_clear = cx.weak_entity();
         preferences.update(cx, |prefs, _| {
             prefs.set_on_preferences_change(move |updated, _, cx| {
                 let save_history = updated.save_history;
+                let retention = HistoryRetention::from_preferences(updated);
                 let _ = weak_home.update(cx, |home, cx| {
                     home.set_history_enabled(save_history, cx);
+                });
+                let remaining = weak_history
+                    .update(cx, |history, cx| {
+                        history.apply_retention(retention, cx);
+                        history.entry_count()
+                    })
+                    .unwrap_or(0);
+                let weak_prefs_deferred = weak_prefs_for_count.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_prefs_deferred.update(cx, |prefs, cx| {
+                        prefs.set_history_entry_count(remaining, cx);
+                    });
+                });
+            });
+            prefs.set_on_clear_history(move |window, cx| {
+                let _ = weak_dashboard_for_clear.update(cx, |dashboard, cx| {
+                    dashboard.navigate(HISTORY_INDEX, window, cx);
+                    dashboard
+                        .history
+                        .update(cx, |history, cx| history.request_clear_history(window, cx));
+                });
+            });
+        });
+        let weak_prefs_for_history = preferences.downgrade();
+        let weak_prefs_for_cleared = preferences.downgrade();
+        let weak_home_for_cleared = home.downgrade();
+        let weak_settings_from_history = cx.weak_entity();
+        history.update(cx, |history, _| {
+            history.set_on_enable_history(move |window, cx| {
+                let _ = weak_prefs_for_history.update(cx, |prefs, cx| {
+                    let _ = prefs.set_save_history(true, window, cx);
+                });
+            });
+            history.set_on_open_settings(move |window, cx| {
+                let _ = weak_settings_from_history.update(cx, |dashboard, cx| {
+                    dashboard.navigate(SETTINGS_INDEX, window, cx);
+                });
+            });
+            history.set_on_cleared(move |_, _, cx| {
+                let _ = weak_prefs_for_cleared.update(cx, |prefs, cx| {
+                    prefs.set_history_entry_count(0, cx);
+                });
+                let _ = weak_home_for_cleared.update(cx, |home, cx| {
+                    home.set_recent_dictations(Vec::new(), cx);
                 });
             });
         });
@@ -277,6 +337,8 @@ impl Dashboard {
                     let theme = Theme::from_appearance(resolved);
                     this.theme = theme;
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
+                    this.history
+                        .update(cx, |history, cx| history.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
@@ -309,6 +371,7 @@ impl Dashboard {
             action_focus,
             pages,
             home,
+            history,
             preferences,
             demo,
             bridge,
@@ -343,6 +406,8 @@ impl Dashboard {
         if self.theme != theme {
             self.theme = theme;
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
+            self.history
+                .update(cx, |history, cx| history.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             self.preferences
                 .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
@@ -364,6 +429,9 @@ impl Dashboard {
         if self.active == HOME_INDEX {
             self.home
                 .update(cx, |home, cx| home.focus_initial(window, cx));
+        } else if self.active == HISTORY_INDEX {
+            self.history
+                .update(cx, |history, cx| history.focus_initial(window, cx));
         } else if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
@@ -433,6 +501,8 @@ impl Dashboard {
         ));
         if self.active == HOME_INDEX {
             nodes.extend(self.home.read(cx).accessible_nodes());
+        } else if self.active == HISTORY_INDEX {
+            nodes.extend(self.history.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
         } else if self.active == SETTINGS_INDEX {
@@ -539,6 +609,10 @@ impl Dashboard {
             && self
                 .demo
                 .update(cx, |demo, cx| demo.dismiss_active(window, cx)))
+            || (self.active == HISTORY_INDEX
+                && self
+                    .history
+                    .update(cx, |history, cx| history.dismiss_active(window, cx)))
             || (self.active == SETTINGS_INDEX
                 && self
                     .preferences
@@ -640,10 +714,12 @@ impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
         let home_active = active == HOME_INDEX;
+        let history_active = active == HISTORY_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page = home_active || demo_active || settings_active;
+        let custom_page = home_active || history_active || demo_active || settings_active;
         let home = self.home.clone();
+        let history = self.history.clone();
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -655,6 +731,7 @@ impl Render for Dashboard {
             .flex_col()
             .w(px(theme.layout.sidebar_width))
             .p(px(theme.spacing.md))
+            .overflow_y_scroll()
             .bg(theme.palette.sidebar)
             .child(
                 div()
@@ -937,6 +1014,8 @@ impl Render for Dashboard {
                     .whitespace_normal()
                     .child(if home_active {
                         "Live recording status, device setup, and local activity."
+                    } else if history_active {
+                        "Saved dictations grouped by date • Search, copy, or replay locally."
                     } else if demo_active {
                         "Interactive component gallery • Draft state only."
                     } else if settings_active {
@@ -981,6 +1060,7 @@ impl Render for Dashboard {
                     }))
                     .child(home)
             })
+            .when(history_active, |panel| panel.child(history))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
             .when(!custom_page, |panel| {
@@ -1703,7 +1783,7 @@ mod tests {
         });
 
         // Validate accessibility tree across representative pages.
-        for key in ["cmd-1", "cmd-8", "cmd-,", "cmd-shift-c"] {
+        for key in ["cmd-1", "cmd-8", "cmd-,", "cmd-shift-h", "cmd-shift-c"] {
             cx.simulate_keystrokes(key);
             cx.update(|_, cx| {
                 let nodes = dashboard.read(cx).accessible_nodes(cx);
@@ -1895,6 +1975,183 @@ mod tests {
                         "{id} clips horizontally in {appearance:?} at {width}x{height}"
                     );
                 }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn history_view_syncs_migrated_entries_and_retention_settings_with_dashboard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 960.0);
+
+        // Navigate to History via keyboard shortcut.
+        visual.simulate_keystrokes("cmd-shift-h");
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "History");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "history-empty-disabled"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("history-empty-disabled").is_some());
+
+        // Seed migrated entries matching #105 schema while history is disabled ->
+        // entries stay hidden for privacy until enabled.
+        let ref_now: i64 = 1_776_006_000; // 2026-04-12 15:00:00 UTC
+        let migrated_json = r#"{
+            "version": 1,
+            "entries": [
+                {
+                    "date": "2026-04-12T14:30:00Z",
+                    "text": "Today migrated dictation",
+                    "raw": "today migrated dictation",
+                    "seconds": 3.2,
+                    "model": "Parakeet English",
+                    "app": "Notes"
+                },
+                {
+                    "date": "2026-04-11T09:15:00Z",
+                    "text": "Yesterday migrated dictation",
+                    "seconds": 1.8,
+                    "model": "Whisper Base",
+                    "app": "Terminal"
+                },
+                {
+                    "date": "2026-03-01T12:00:00Z",
+                    "text": "Older migrated dictation",
+                    "seconds": 4.0
+                }
+            ]
+        }"#;
+        visual.update(|window, cx| {
+            let history = dashboard.read(cx).history.clone();
+            let preferences = dashboard.read(cx).preferences.clone();
+            let count = history.update(cx, |history, cx| {
+                history.set_reference_time(ref_now, 0, cx);
+                let imported = history
+                    .import_migrated_json(migrated_json, cx)
+                    .expect("migrated history imports");
+                assert_eq!(imported, 3);
+                history.entry_count()
+            });
+            preferences.update(cx, |prefs, cx| {
+                prefs.set_history_entry_count(count, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        // Still disabled, so entries remain hidden behind the disabled notice.
+        assert!(visual.debug_bounds("history-retained-note").is_some());
+        assert!(visual.debug_bounds("history-group-today").is_none());
+
+        // Turn on history from History view -> syncs Settings and reveals all 3 date groups.
+        let enable_btn = visual
+            .debug_bounds("history-enable-history")
+            .expect("turn on history button")
+            .center();
+        visual.simulate_click(enable_btn, Default::default());
+        visual.update(|window, cx| {
+            assert!(dashboard.read(cx).preferences.read(cx).save_history());
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("history-group-today").is_some());
+        assert!(visual.debug_bounds("history-group-yesterday").is_some());
+        assert!(visual.debug_bounds("history-group-2026-03-01").is_some());
+
+        // Open Settings from History, change retention age to Last 7 days (index 2) ->
+        // the older March 1 entry is pruned immediately.
+        let settings_btn = visual
+            .debug_bounds("history-open-settings")
+            .expect("history settings button")
+            .center();
+        visual.simulate_click(settings_btn, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Settings");
+            let _ = window.draw(cx);
+        });
+        let days_trigger = visual
+            .debug_bounds("prefs-history-days-trigger")
+            .expect("history days select")
+            .center();
+        visual.simulate_click(days_trigger, Default::default());
+        let seven_days = visual
+            .debug_bounds("prefs-history-days-option-2")
+            .expect("last 7 days option")
+            .center();
+        visual.simulate_click(seven_days, Default::default());
+
+        visual.simulate_keystrokes("cmd-shift-h");
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(view.history.read(cx).entry_count(), 2);
+            let nodes = view.history.read(cx).accessible_nodes();
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "history-group-today"));
+            assert!(nodes.iter().any(|n| n.id == "history-group-yesterday"));
+            assert!(!nodes.iter().any(|n| n.id == "history-group-2026-03-01"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("history-group-today").is_some());
+        assert!(visual.debug_bounds("history-group-yesterday").is_some());
+
+        // Trigger Clear history from Settings -> navigates to History and opens confirmation dialog.
+        visual.simulate_keystrokes("cmd-,");
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let clear_from_settings = visual
+            .debug_bounds("prefs-clear-history")
+            .expect("clear history in settings")
+            .center();
+        visual.simulate_click(clear_from_settings, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "History");
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("history-clear-dialog-card").is_some());
+        let confirm = visual
+            .debug_bounds("history-clear-dialog-confirm")
+            .expect("confirm clear")
+            .center();
+        visual.simulate_click(confirm, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(dashboard.read(cx).history.read(cx).entry_count(), 0);
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("history-empty-ready").is_some());
+    }
+
+    #[gpui::test]
+    fn history_view_fits_minimum_and_default_windows_in_both_appearances(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (_owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            visual.simulate_keystrokes("cmd-shift-h");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let history_root = visual
+                    .debug_bounds("voxa-history-view")
+                    .expect("history root");
+                let toolbar = visual
+                    .debug_bounds("history-toolbar")
+                    .expect("history toolbar");
+                assert_inside(history_root, content, "history view");
+                assert!(
+                    toolbar.origin.x >= history_root.origin.x
+                        && toolbar.origin.x + toolbar.size.width
+                            <= history_root.origin.x + history_root.size.width,
+                    "history toolbar clips horizontally in {appearance:?} at {width}x{height}"
+                );
             }
         }
     }
