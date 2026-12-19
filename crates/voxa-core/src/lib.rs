@@ -3,6 +3,7 @@
 mod command;
 pub mod delivery;
 pub mod dispatch;
+pub mod ducking;
 mod event;
 pub mod import;
 pub mod lifecycle;
@@ -17,6 +18,10 @@ pub mod trigger;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
+pub use ducking::{
+    DuckingControl, DuckingOutcome, DuckingTransition, PLAYBACK_STEP_TOLERANCE, PlaybackDucker,
+    RestoreOutcome,
+};
 pub use event::{AppEvent, InputChange};
 pub use import::{
     IMPORT_AUDIO_CHUNK_SAMPLES, ImportAudioChunk, ImportAudioInfo, ImportAudioSource,

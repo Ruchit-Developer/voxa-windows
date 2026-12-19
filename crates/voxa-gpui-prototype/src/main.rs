@@ -4,6 +4,10 @@ mod process;
 #[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
+mod controls;
+#[cfg(target_os = "macos")]
+mod demo;
+#[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
 mod navigation;
