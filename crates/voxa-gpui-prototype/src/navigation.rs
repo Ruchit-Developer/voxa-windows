@@ -12,6 +12,7 @@ use crate::{
     },
     history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
+    models::{MemoryModelAdapter, ModelsView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     theme::{StyledText, Theme, ThemeAppearance},
 };
@@ -45,6 +46,7 @@ const SECTIONS: [(&str, &str, &[&str]); 14] = [
 const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
+const MODELS_INDEX: usize = 5;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
@@ -127,6 +129,7 @@ pub struct Dashboard {
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    models: Entity<ModelsView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -220,6 +223,9 @@ impl Dashboard {
                             .history
                             .update(cx, |history, cx| history.set_theme(theme, cx));
                         dashboard
+                            .models
+                            .update(cx, |models, cx| models.set_theme(theme, cx));
+                        dashboard
                             .demo
                             .update(cx, |demo, cx| demo.set_theme(theme, cx));
                         cx.notify();
@@ -239,6 +245,15 @@ impl Dashboard {
         let initial_history_state =
             HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
         let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
+        let models = cx.new(|cx| {
+            ModelsView::new(
+                theme,
+                Box::new(MemoryModelAdapter::new()),
+                bridge.clone(),
+                window,
+                cx,
+            )
+        });
         let weak_home = home.downgrade();
         let weak_history = history.downgrade();
         let weak_prefs_for_count = preferences.downgrade();
@@ -339,6 +354,8 @@ impl Dashboard {
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
                     this.history
                         .update(cx, |history, cx| history.set_theme(theme, cx));
+                    this.models
+                        .update(cx, |models, cx| models.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
@@ -372,6 +389,7 @@ impl Dashboard {
             pages,
             home,
             history,
+            models,
             preferences,
             demo,
             bridge,
@@ -408,6 +426,8 @@ impl Dashboard {
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
             self.history
                 .update(cx, |history, cx| history.set_theme(theme, cx));
+            self.models
+                .update(cx, |models, cx| models.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             self.preferences
                 .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
@@ -432,6 +452,9 @@ impl Dashboard {
         } else if self.active == HISTORY_INDEX {
             self.history
                 .update(cx, |history, cx| history.focus_initial(window, cx));
+        } else if self.active == MODELS_INDEX {
+            self.models
+                .update(cx, |models, cx| models.focus_initial(window, cx));
         } else if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
@@ -503,6 +526,8 @@ impl Dashboard {
             nodes.extend(self.home.read(cx).accessible_nodes());
         } else if self.active == HISTORY_INDEX {
             nodes.extend(self.history.read(cx).accessible_nodes());
+        } else if self.active == MODELS_INDEX {
+            nodes.extend(self.models.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
         } else if self.active == SETTINGS_INDEX {
@@ -613,6 +638,10 @@ impl Dashboard {
                 && self
                     .history
                     .update(cx, |history, cx| history.dismiss_active(window, cx)))
+            || (self.active == MODELS_INDEX
+                && self
+                    .models
+                    .update(cx, |models, cx| models.dismiss_active(window, cx)))
             || (self.active == SETTINGS_INDEX
                 && self
                     .preferences
@@ -715,11 +744,15 @@ impl Render for Dashboard {
         let active = self.active;
         let home_active = active == HOME_INDEX;
         let history_active = active == HISTORY_INDEX;
+        let models_active = active == MODELS_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page = home_active || history_active || demo_active || settings_active;
+        let custom_page =
+            home_active || history_active || models_active || demo_active || settings_active;
         let home = self.home.clone();
         let history = self.history.clone();
+        let models = self.models.clone();
+
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -1016,6 +1049,8 @@ impl Render for Dashboard {
                         "Live recording status, device setup, and local activity."
                     } else if history_active {
                         "Saved dictations grouped by date • Search, copy, or replay locally."
+                    } else if models_active {
+                        "Verified local speech models • Install, verify, switch, unload or remove."
                     } else if demo_active {
                         "Interactive component gallery • Draft state only."
                     } else if settings_active {
@@ -1061,6 +1096,7 @@ impl Render for Dashboard {
                     .child(home)
             })
             .when(history_active, |panel| panel.child(history))
+            .when(models_active, |panel| panel.child(models))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
             .when(!custom_page, |panel| {
@@ -1977,6 +2013,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn models_view_navigates_and_renders_through_dashboard(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-6");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Models");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "models-active-summary"));
+            assert!(nodes.iter().any(|n| n.id == "models-memory-select"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-models-view").is_some());
+        assert!(visual.debug_bounds("models-memory-card").is_some());
     }
 
     #[gpui::test]
