@@ -12,6 +12,7 @@ use crate::{
     },
     history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
+    output::{OutputPreferencesStore, OutputPreferencesView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
     theme::{StyledText, Theme, ThemeAppearance},
 };
@@ -45,6 +46,7 @@ const SECTIONS: [(&str, &str, &[&str]); 14] = [
 const HOME_INDEX: usize = 0;
 const INSIGHTS_INDEX: usize = 1;
 const DICTIONARY_INDEX: usize = 2;
+const OUTPUT_INDEX: usize = 9;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
@@ -127,6 +129,7 @@ pub struct Dashboard {
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    output: Entity<OutputPreferencesView>,
     preferences: Entity<GeneralPreferencesView>,
     demo: Entity<ComponentDemo>,
     bridge: AppBridge,
@@ -220,6 +223,9 @@ impl Dashboard {
                             .history
                             .update(cx, |history, cx| history.set_theme(theme, cx));
                         dashboard
+                            .output
+                            .update(cx, |output, cx| output.set_theme(theme, cx));
+                        dashboard
                             .demo
                             .update(cx, |demo, cx| demo.set_theme(theme, cx));
                         cx.notify();
@@ -239,6 +245,12 @@ impl Dashboard {
         let initial_history_state =
             HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
         let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
+        #[cfg(test)]
+        let output_store = OutputPreferencesStore::memory();
+        #[cfg(not(test))]
+        let output_store = OutputPreferencesStore::default_user_store()
+            .unwrap_or_else(OutputPreferencesStore::memory);
+        let output = cx.new(|cx| OutputPreferencesView::new(output_store, theme, window, cx));
         let weak_home = home.downgrade();
         let weak_history = history.downgrade();
         let weak_prefs_for_count = preferences.downgrade();
@@ -339,6 +351,8 @@ impl Dashboard {
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
                     this.history
                         .update(cx, |history, cx| history.set_theme(theme, cx));
+                    this.output
+                        .update(cx, |output, cx| output.set_theme(theme, cx));
                     this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
@@ -372,6 +386,7 @@ impl Dashboard {
             pages,
             home,
             history,
+            output,
             preferences,
             demo,
             bridge,
@@ -401,6 +416,11 @@ impl Dashboard {
     }
 
     #[cfg(test)]
+    pub(crate) fn output_view(&self) -> &Entity<OutputPreferencesView> {
+        &self.output
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_appearance(&mut self, appearance: ThemeAppearance, cx: &mut Context<Self>) {
         let theme = Theme::from_appearance(appearance);
         if self.theme != theme {
@@ -408,6 +428,8 @@ impl Dashboard {
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
             self.history
                 .update(cx, |history, cx| history.set_theme(theme, cx));
+            self.output
+                .update(cx, |output, cx| output.set_theme(theme, cx));
             self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             self.preferences
                 .update(cx, |prefs, cx| prefs.set_theme(theme, cx));
@@ -432,6 +454,9 @@ impl Dashboard {
         } else if self.active == HISTORY_INDEX {
             self.history
                 .update(cx, |history, cx| history.focus_initial(window, cx));
+        } else if self.active == OUTPUT_INDEX {
+            self.output
+                .update(cx, |output, cx| output.focus_initial(window, cx));
         } else if self.active == COMPONENTS_INDEX {
             self.demo
                 .update(cx, |demo, cx| demo.focus_initial(window, cx));
@@ -503,6 +528,8 @@ impl Dashboard {
             nodes.extend(self.home.read(cx).accessible_nodes());
         } else if self.active == HISTORY_INDEX {
             nodes.extend(self.history.read(cx).accessible_nodes());
+        } else if self.active == OUTPUT_INDEX {
+            nodes.extend(self.output.read(cx).accessible_nodes());
         } else if self.active == COMPONENTS_INDEX {
             nodes.extend(self.demo.read(cx).accessible_nodes());
         } else if self.active == SETTINGS_INDEX {
@@ -613,6 +640,10 @@ impl Dashboard {
                 && self
                     .history
                     .update(cx, |history, cx| history.dismiss_active(window, cx)))
+            || (self.active == OUTPUT_INDEX
+                && self
+                    .output
+                    .update(cx, |output, cx| output.dismiss_active(window, cx)))
             || (self.active == SETTINGS_INDEX
                 && self
                     .preferences
@@ -715,11 +746,14 @@ impl Render for Dashboard {
         let active = self.active;
         let home_active = active == HOME_INDEX;
         let history_active = active == HISTORY_INDEX;
+        let output_active = active == OUTPUT_INDEX;
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
-        let custom_page = home_active || history_active || demo_active || settings_active;
+        let custom_page =
+            home_active || history_active || output_active || demo_active || settings_active;
         let home = self.home.clone();
         let history = self.history.clone();
+        let output = self.output.clone();
         let demo = self.demo.clone();
         let preferences = self.preferences.clone();
         let theme = self.theme;
@@ -1016,6 +1050,8 @@ impl Render for Dashboard {
                         "Live recording status, device setup, and local activity."
                     } else if history_active {
                         "Saved dictations grouped by date • Search, copy, or replay locally."
+                    } else if output_active {
+                        "Formatting, vocabulary and ordered workflow steps • Preview runs locally without saving."
                     } else if demo_active {
                         "Interactive component gallery • Draft state only."
                     } else if settings_active {
@@ -1061,6 +1097,7 @@ impl Render for Dashboard {
                     .child(home)
             })
             .when(history_active, |panel| panel.child(history))
+            .when(output_active, |panel| panel.child(output))
             .when(demo_active, |panel| panel.child(demo))
             .when(settings_active, |panel| panel.child(preferences))
             .when(!custom_page, |panel| {
@@ -1977,6 +2014,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn output_view_navigates_previews_persists_and_restores_defaults_through_dashboard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 3200.0);
+        visual.simulate_keystrokes("cmd-0");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Output");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|n| n.id == "output-dictionary"));
+            assert!(nodes.iter().any(|n| n.id == "output-preview-run"));
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-output-view").is_some());
+
+        // Edit the dictionary through the text area with multilingual text.
+        let dict = visual
+            .debug_bounds("output-dictionary")
+            .expect("dictionary field")
+            .center();
+        visual.simulate_click(dict, Default::default());
+        let output_entity = visual.update(|_, cx| dashboard.read(cx).output_view().clone());
+        visual.update(|_, cx| {
+            output_entity.update(cx, |output, cx| {
+                output.set_dictionary_for_test("café => coffee\nनमस्ते => नमस्कार");
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            output_entity.update(cx, |output, cx| {
+                output.save_for_test(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        visual.update(|window, cx| {
+            let output = dashboard.read(cx).output_view().read(cx);
+            assert_eq!(output.dictionary_text(), "café => coffee\nनमस्ते => नमस्कार");
+            assert_eq!(output.validation_message(), None);
+            let _ = window.draw(cx);
+        });
+
+        // Enter multilingual preview input and run the side-effect-free preview.
+        visual.update(|_, cx| {
+            output_entity.update(cx, |output, cx| {
+                output.set_preview_input_for_test("café\nनमस्ते");
+                cx.notify();
+            });
+        });
+        let run = visual
+            .debug_bounds("output-preview-run")
+            .expect("preview button")
+            .center();
+        visual.simulate_click(run, Default::default());
+        visual.update(|window, cx| {
+            let output = dashboard.read(cx).output_view().read(cx);
+            assert!(output.preview_output().contains("coffee"));
+            assert!(output.preview_output().contains("नमस्कार"));
+            let _ = window.draw(cx);
+        });
+
+        // Reset to defaults restores formatting, vocabulary and workflow steps.
+        let reset = visual
+            .debug_bounds("output-reset")
+            .expect("reset button")
+            .center();
+        visual.simulate_click(reset, Default::default());
+        visual.update(|window, cx| {
+            let output = dashboard.read(cx).output_view().read(cx);
+            assert_eq!(output.dictionary_text(), "");
+            assert_eq!(output.template_text(), "{text}");
+            assert_eq!(output.validation_message(), None);
+            let _ = window.draw(cx);
+        });
     }
 
     #[gpui::test]
