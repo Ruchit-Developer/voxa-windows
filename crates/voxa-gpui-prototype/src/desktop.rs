@@ -18,15 +18,24 @@ use crate::{
     bridge::{AppBridge, SnapshotUpdate},
     navigation::{self, Dashboard},
     overlay::OverlayViewState,
+    theme::LayoutTokens,
 };
 
 actions!(voxa, [Quit]);
 
 fn open(cx: &mut App, bridge: &AppBridge, windows: &RefCell<DesktopWindows>) {
-    let bounds = Bounds::centered(None, size(px(740.), px(570.)), cx);
+    let layout = LayoutTokens::standard();
+    let bounds = Bounds::centered(
+        None,
+        size(px(layout.dashboard_width), px(layout.dashboard_height)),
+        cx,
+    );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(620.), px(530.))),
+        window_min_size: Some(size(
+            px(layout.dashboard_min_width),
+            px(layout.dashboard_min_height),
+        )),
         ..Default::default()
     };
     let bridge = bridge.clone();

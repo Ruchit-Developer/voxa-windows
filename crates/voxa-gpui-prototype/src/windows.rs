@@ -10,7 +10,10 @@
 // application snapshot bridge in issue #91.
 #![allow(dead_code)]
 
-use crate::overlay::{IndicatorPhase, OverlayViewState, RecordingOverlay};
+use crate::{
+    overlay::{IndicatorPhase, OverlayViewState, RecordingOverlay},
+    theme::LayoutTokens,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, DisplayId as GpuiDisplayId, Entity, Pixels,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px, size,
@@ -30,8 +33,9 @@ pub struct OverlayGeometry {
 
 impl Default for OverlayGeometry {
     fn default() -> Self {
+        let layout = LayoutTokens::standard();
         Self {
-            size: Size::new(200.0, 40.0),
+            size: Size::new(layout.overlay_width, layout.overlay_height),
             margin: DEFAULT_OVERLAY_MARGIN,
         }
     }
@@ -355,8 +359,8 @@ impl DesktopWindows {
         let options = overlay_window_options(gpui_bounds(placement.bounds), display_id);
         let state = self.state.clone();
         let mut view_slot = None;
-        let opened = cx.open_window(options, |_window, cx| {
-            let view = cx.new(|_cx| RecordingOverlay::new(state));
+        let opened = cx.open_window(options, |window, cx| {
+            let view = cx.new(|cx| RecordingOverlay::new(state, window, cx));
             view_slot = Some(view.clone());
             view
         });
