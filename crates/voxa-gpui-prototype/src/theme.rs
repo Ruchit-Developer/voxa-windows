@@ -7,7 +7,7 @@
 //! changes. Contrast and layout checks live with the tokens so new appearances
 //! cannot drift from the shared palette.
 
-use gpui::{FontWeight, Rgba, Styled, Window, WindowAppearance, px};
+use gpui::{BoxShadow, FontWeight, Rgba, Styled, Window, WindowAppearance, point, px};
 
 /// System UI font family shared by the macOS GPUI surface.
 pub const SYSTEM_FONT: &str = ".SystemUIFont";
@@ -145,6 +145,22 @@ impl Radii {
     }
 }
 
+/// Focus ring geometry shared by every keyboard-focusable control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusTokens {
+    pub ring_width: f32,
+    pub ring_offset: f32,
+}
+
+impl FocusTokens {
+    pub const fn standard() -> Self {
+        Self {
+            ring_width: 2.0,
+            ring_offset: 1.5,
+        }
+    }
+}
+
 /// Dashboard and overlay measurements used across views and window setup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutTokens {
@@ -249,6 +265,7 @@ pub struct Theme {
     pub typography: Typography,
     pub spacing: Spacing,
     pub radii: Radii,
+    pub focus: FocusTokens,
     pub layout: LayoutTokens,
 }
 
@@ -260,6 +277,7 @@ impl Theme {
             typography: Typography::standard(),
             spacing: Spacing::standard(),
             radii: Radii::standard(),
+            focus: FocusTokens::standard(),
             layout: LayoutTokens::standard(),
         }
     }
@@ -271,8 +289,39 @@ impl Theme {
             typography: Typography::standard(),
             spacing: Spacing::standard(),
             radii: Radii::standard(),
+            focus: FocusTokens::standard(),
             layout: LayoutTokens::standard(),
         }
+    }
+
+    /// Outer focus ring painted via zero-blur box shadow so layout bounds stay
+    /// stable when keyboard focus moves.
+    pub fn focus_ring_shadows(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.palette.border_focus.into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(self.focus.ring_width),
+        }]
+    }
+
+    /// Two-layer focus ring for controls filled with `palette.accent`, adding a
+    /// canvas separation ring before the outer focus ring.
+    pub fn focus_ring_on_accent_shadows(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: self.palette.canvas.into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(self.focus.ring_offset),
+            },
+            BoxShadow {
+                color: self.palette.border_focus.into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(self.focus.ring_offset + self.focus.ring_width),
+            },
+        ]
     }
 
     pub fn from_appearance(appearance: ThemeAppearance) -> Self {
@@ -436,6 +485,20 @@ mod tests {
                 3.0,
                 "focus ring on surface",
             );
+            assert_contrast(
+                appearance,
+                p.border_focus,
+                p.sidebar,
+                3.0,
+                "focus ring on sidebar",
+            );
+            assert_contrast(
+                appearance,
+                p.border_focus,
+                p.sidebar_selected,
+                3.0,
+                "focus ring on selected sidebar row",
+            );
             assert_contrast(appearance, p.border, p.canvas, 3.0, "border on canvas");
             assert_contrast(appearance, p.border, p.surface, 3.0, "border on surface");
             assert_contrast(appearance, p.border, p.sidebar, 3.0, "border on sidebar");
@@ -511,6 +574,13 @@ mod tests {
                 assert!(control_radius >= 6.0 && control_radius <= device_overlay_height / 2.0);
                 let stroke = 1.0 * scale;
                 assert!(stroke >= 1.0, "borders must remain visible at {scale}x");
+                assert!(
+                    theme.focus.ring_width * scale >= 2.0,
+                    "focus ring must remain >= 2 px at {scale}x"
+                );
+                assert!(theme.focus.ring_offset > 0.0);
+                assert_eq!(theme.focus_ring_shadows().len(), 1);
+                assert_eq!(theme.focus_ring_on_accent_shadows().len(), 2);
                 assert!(contrast_ratio(theme.palette.text_primary, theme.palette.canvas) >= 7.0);
             }
         }
