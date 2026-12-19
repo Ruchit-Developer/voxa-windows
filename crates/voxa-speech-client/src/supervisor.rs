@@ -17,7 +17,10 @@
 //! the child before returning, and the destructor initiates the same
 //! nonblocking cleanup as shutdown.
 
-use crate::{ClientError, PipeReader, PipeWriter, RequestDeadlines, RequestIdSource, SpeechClient};
+use crate::{
+    ClientError, LocatedWorker, PipeReader, PipeWriter, RequestDeadlines, RequestIdSource,
+    SpeechClient, WorkerLocator, WorkerLocatorError, locate_worker,
+};
 use std::{
     process::{Child, Command, Stdio},
     sync::{
@@ -204,6 +207,26 @@ impl WorkerSupervisor {
                 stopping_signal: Mutex::new(None),
             }),
         }
+    }
+
+    /// Build a dormant supervisor for an already-located packaged speech
+    /// worker.
+    pub fn from_located_worker(worker: &LocatedWorker) -> Self {
+        Self::new(worker.command())
+    }
+
+    /// Locate and verify the packaged speech worker relative to the current
+    /// executable and build a dormant supervisor for it.
+    pub fn from_packaged_worker() -> Result<Self, WorkerLocatorError> {
+        let worker = locate_worker()?;
+        Ok(Self::from_located_worker(&worker))
+    }
+
+    /// Locate and verify the packaged speech worker using a custom
+    /// [`WorkerLocator`] and build a dormant supervisor for it.
+    pub fn from_locator(locator: &WorkerLocator) -> Result<Self, WorkerLocatorError> {
+        let worker = locator.locate()?;
+        Ok(Self::from_located_worker(&worker))
     }
 
     /// Share a request ID allocator across restarts. The allocator is kept by
