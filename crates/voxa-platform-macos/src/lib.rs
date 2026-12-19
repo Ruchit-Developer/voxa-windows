@@ -1,6 +1,7 @@
 //! Quartz Command-V for the checked destination. Posting provides no
 //! acknowledgement from the editor, so never retry a submitted event.
 #![cfg(target_os = "macos")]
+pub mod media;
 pub mod playback;
 
 use std::ffi::c_void;

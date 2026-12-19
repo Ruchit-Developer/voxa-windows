@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod insertion;
+pub mod media;
 pub mod permissions;
 pub mod playback;
 
@@ -96,6 +97,7 @@ pub enum Capability {
     PermissionSettings,
     LaunchAtLogin,
     PlaybackVolume,
+    MediaPause,
 }
 
 /// Actions for the UI to offer. A fallback never performs an action on its own.
@@ -109,6 +111,7 @@ pub enum Fallback {
     OpenSystemSettingsManually,
     LaunchManually,
     AdjustPlaybackManually,
+    PauseMediaManually,
     Retry,
 }
 
@@ -127,6 +130,7 @@ impl Capability {
                 Self::PermissionSettings => Fallback::OpenSystemSettingsManually,
                 Self::LaunchAtLogin => Fallback::LaunchManually,
                 Self::PlaybackVolume => Fallback::AdjustPlaybackManually,
+                Self::MediaPause => Fallback::PauseMediaManually,
             },
         }
     }
