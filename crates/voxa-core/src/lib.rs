@@ -7,6 +7,7 @@ pub mod ducking;
 mod event;
 pub mod import;
 pub mod lifecycle;
+pub mod media;
 pub mod overlay;
 pub mod preview;
 pub mod protection;
@@ -30,6 +31,7 @@ pub use import::{
     TranscriptExportFormat,
 };
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
+pub use media::{MediaPauseOutcome, MediaPauseTransition, MediaPauser, MediaResumeOutcome};
 pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
 pub use protection::{BlockedDelivery, DeliveryAccess, PreviewAccess, ProtectionPolicy};
 pub use recovery::{

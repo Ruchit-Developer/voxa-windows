@@ -6,13 +6,19 @@
 //! both system appearances and is reachable from the sidebar as Components.
 
 use crate::{
+    a11y::{AccessibilityNode, AccessibleRole, AccessibleState},
     controls::{
         Button, ButtonVariant, Select, SelectOptionClick, TextField, TextFieldState, Toggle,
         ValidationMessage,
     },
+    feedback::{
+        DialogState, ErrorStateCard, ModalDialog, NotificationBanner, NotificationCenter,
+        ProgressIndicator, ProgressMode, ProgressTracker, ServiceFailure,
+    },
     theme::{StyledText, Theme},
 };
 use gpui::{ClickEvent, Context, FocusHandle, Render, SharedString, Window, div, prelude::*, px};
+use voxa_core::AppError;
 
 pub struct ComponentDemo {
     theme: Theme,
@@ -45,6 +51,19 @@ pub struct ComponentDemo {
     select_disabled_focus: FocusHandle,
     select_busy_focus: FocusHandle,
     select_invalid_focus: FocusHandle,
+    notifications: NotificationCenter,
+    progress: ProgressTracker,
+    dialog: Option<DialogState>,
+    dialog_return_focus: Option<FocusHandle>,
+    show_error_card: bool,
+    feedback_retries: usize,
+    dialog_confirmations: usize,
+    feedback_fail_focus: FocusHandle,
+    feedback_blocked_focus: FocusHandle,
+    feedback_progress_focus: FocusHandle,
+    feedback_dialog_focus: FocusHandle,
+    dialog_confirm_focus: FocusHandle,
+    dialog_cancel_focus: FocusHandle,
 }
 
 impl ComponentDemo {
@@ -65,6 +84,12 @@ impl ComponentDemo {
         let select_disabled_focus = cx.focus_handle().tab_stop(false);
         let select_busy_focus = cx.focus_handle().tab_stop(false);
         let select_invalid_focus = active_focus(cx);
+        let feedback_fail_focus = active_focus(cx);
+        let feedback_blocked_focus = active_focus(cx);
+        let feedback_progress_focus = active_focus(cx);
+        let feedback_dialog_focus = active_focus(cx);
+        let dialog_confirm_focus = active_focus(cx);
+        let dialog_cancel_focus = active_focus(cx);
         Self {
             theme,
             name: TextFieldState::new("Ada Lovelace"),
@@ -96,7 +121,37 @@ impl ComponentDemo {
             select_disabled_focus,
             select_busy_focus,
             select_invalid_focus,
+            notifications: NotificationCenter::default(),
+            progress: ProgressTracker::new(),
+            dialog: None,
+            dialog_return_focus: None,
+            show_error_card: true,
+            feedback_retries: 0,
+            dialog_confirmations: 0,
+            feedback_fail_focus,
+            feedback_blocked_focus,
+            feedback_progress_focus,
+            feedback_dialog_focus,
+            dialog_confirm_focus,
+            dialog_cancel_focus,
         }
+    }
+
+    /// Dismiss the active demo dialog or topmost demo notification on Escape.
+    pub fn dismiss_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dialog.is_some() {
+            self.dialog = None;
+            if let Some(focus) = self.dialog_return_focus.take() {
+                focus.focus(window);
+            }
+            cx.notify();
+            return true;
+        }
+        if self.notifications.dismiss_topmost().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -110,6 +165,145 @@ impl ComponentDemo {
     pub fn focus_initial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name_focus.focus(window);
         cx.notify();
+    }
+
+    /// Accessibility metadata for every control and message in visual order.
+    pub fn accessible_nodes(&self) -> Vec<AccessibilityNode> {
+        let active_state = AccessibleState {
+            focusable: true,
+            ..Default::default()
+        };
+        let disabled_state = AccessibleState {
+            disabled: true,
+            ..Default::default()
+        };
+        let busy_state = AccessibleState {
+            busy: true,
+            ..Default::default()
+        };
+        vec![
+            AccessibilityNode::new("demo-button-primary", AccessibleRole::Button, "Save")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new("demo-button-secondary", AccessibleRole::Button, "Cancel")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-button-destructive-disabled",
+                AccessibleRole::Button,
+                "Delete",
+            )
+            .state(disabled_state),
+            AccessibilityNode::new(
+                "demo-button-primary-busy",
+                AccessibleRole::Button,
+                "Saving…",
+            )
+            .state(busy_state),
+            AccessibilityNode::new("demo-field-name", AccessibleRole::TextField, "Display name")
+                .description("Focused editing works with keyboard and pointer.")
+                .state(active_state)
+                .tab_stop(true),
+            AccessibilityNode::new("demo-field-email", AccessibleRole::TextField, "Email")
+                .description("Enter a valid email address.")
+                .state(AccessibleState {
+                    focusable: true,
+                    invalid: true,
+                    ..Default::default()
+                })
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-field-disabled",
+                AccessibleRole::TextField,
+                "Workspace",
+            )
+            .state(disabled_state),
+            AccessibilityNode::new("demo-field-busy", AccessibleRole::TextField, "Availability")
+                .state(busy_state),
+            AccessibilityNode::new(
+                "demo-toggle-live",
+                AccessibleRole::Switch,
+                "Live transcription",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                checked: Some(self.live_transcription),
+                ..Default::default()
+            })
+            .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-toggle-disabled",
+                AccessibleRole::Switch,
+                "Sound cues (disabled)",
+            )
+            .state(AccessibleState {
+                disabled: true,
+                checked: Some(self.disabled_toggle),
+                ..Default::default()
+            }),
+            AccessibilityNode::new("demo-toggle-busy", AccessibleRole::Switch, "Model sync").state(
+                AccessibleState {
+                    busy: true,
+                    checked: Some(self.busy_toggle),
+                    ..Default::default()
+                },
+            ),
+            AccessibilityNode::new(
+                "demo-select-model",
+                AccessibleRole::ComboBox,
+                "Speech model",
+            )
+            .state(AccessibleState {
+                focusable: true,
+                expanded: Some(self.select_model_open),
+                ..Default::default()
+            })
+            .tab_stop(true),
+            AccessibilityNode::new("demo-select-invalid", AccessibleRole::ComboBox, "Language")
+                .description("Choose a language before importing.")
+                .state(AccessibleState {
+                    focusable: true,
+                    invalid: true,
+                    expanded: Some(self.select_invalid_open),
+                    ..Default::default()
+                })
+                .tab_stop(true),
+            AccessibilityNode::new(
+                "demo-select-disabled",
+                AccessibleRole::ComboBox,
+                "Output device (disabled)",
+            )
+            .state(AccessibleState {
+                disabled: true,
+                expanded: Some(false),
+                ..Default::default()
+            }),
+            AccessibilityNode::new(
+                "demo-select-busy",
+                AccessibleRole::ComboBox,
+                "Download source",
+            )
+            .state(AccessibleState {
+                busy: true,
+                expanded: Some(false),
+                ..Default::default()
+            }),
+            AccessibilityNode::new(
+                "demo-message-error",
+                AccessibleRole::Alert,
+                "Enter a valid email address.",
+            ),
+            AccessibilityNode::new(
+                "demo-message-warning",
+                AccessibleRole::Alert,
+                "Playback control is unsupported on this output device.",
+            ),
+            AccessibilityNode::new(
+                "demo-message-hint-secondary",
+                AccessibleRole::Status,
+                "Changes apply only to new recordings.",
+            ),
+        ]
     }
 }
 
@@ -499,6 +693,148 @@ impl Render for ComponentDemo {
                     )),
             );
 
+        let notifications: Vec<_> = self.notifications.items().to_vec();
+        let active_operations: Vec<_> = self.progress.active().to_vec();
+        let active_dialog = self.dialog;
+        let show_error_card = self.show_error_card;
+
+        let feedback = panel("demo-section-feedback")
+            .child(section_title(
+                "Feedback • notifications, nonblocking progress, error states and dialogs",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(theme.spacing.sm))
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-trigger-error",
+                            "Simulate worker error",
+                            self.feedback_fail_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notifications
+                                .push_failure(ServiceFailure::from_app_error(
+                                    AppError::WorkerUnavailable,
+                                    None,
+                                ));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-trigger-blocked",
+                            "Simulate delivery blocked",
+                            self.feedback_blocked_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notifications
+                                .push_failure(ServiceFailure::from_app_error(
+                                    AppError::DeliveryBlocked,
+                                    None,
+                                ));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-start-progress",
+                            "Start download",
+                            self.feedback_progress_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.progress.start(
+                                "Downloading Whisper Base",
+                                Some("Verifying checksum offline…"),
+                                ProgressMode::Determinate {
+                                    completed: 45,
+                                    total: 100,
+                                },
+                                true,
+                            );
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            theme,
+                            "demo-feedback-open-dialog",
+                            "Open confirmation",
+                            self.feedback_dialog_focus.clone(),
+                        )
+                        .variant(ButtonVariant::Destructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.dialog_return_focus = window.focused(cx);
+                            this.dialog = Some(
+                                DialogState::destructive(
+                                    "demo-confirm-dialog",
+                                    "Remove local model?",
+                                    "Removing this model deletes its local files. You can download it again later.",
+                                    "Remove",
+                                )
+                                .with_diagnostic(ServiceFailure::ModelDownloadFailed),
+                            );
+                            this.dialog_cancel_focus.focus(window);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .children(notifications.into_iter().map(|item| {
+                let id = item.id();
+                let banner_id = format!("demo-notification-{}", id.get());
+                let retry_action = item.retry_action();
+                let mut banner = NotificationBanner::new(theme, banner_id, item).on_dismiss(
+                    cx.listener(move |this, _, _, cx| {
+                        this.notifications.dismiss(id);
+                        cx.notify();
+                    }),
+                );
+                if retry_action.is_some() {
+                    banner = banner.on_retry(cx.listener(move |this, _, _, cx| {
+                        this.feedback_retries += 1;
+                        this.notifications.dismiss(id);
+                        cx.notify();
+                    }));
+                }
+                banner
+            }))
+            .children(active_operations.into_iter().map(|operation| {
+                let op_id = operation.id();
+                let progress_id = format!("demo-progress-{}", op_id.get());
+                ProgressIndicator::new(theme, progress_id, operation).on_cancel(cx.listener(
+                    move |this, _, _, cx| {
+                        this.progress.cancel(op_id);
+                        cx.notify();
+                    },
+                ))
+            }))
+            .when(show_error_card, |section| {
+                section.child(
+                    ErrorStateCard::new(
+                        theme,
+                        "demo-error-card",
+                        ServiceFailure::ModelDownloadFailed,
+                    )
+                    .on_retry(cx.listener(|this, _, _, cx| {
+                        this.feedback_retries += 1;
+                        this.show_error_card = false;
+                        cx.notify();
+                    }))
+                    .on_dismiss(cx.listener(|this, _, _, cx| {
+                        this.show_error_card = false;
+                        cx.notify();
+                    })),
+                )
+            });
+
         let click_count = if self.button_clicks == 0 {
             SharedString::new_static("No primary button clicks yet")
         } else if self.button_clicks == 1 {
@@ -514,6 +850,7 @@ impl Render for ComponentDemo {
         div()
             .id("voxa-component-demo")
             .debug_selector(|| "voxa-component-demo".to_owned())
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -547,6 +884,32 @@ impl Render for ComponentDemo {
             .child(toggles)
             .child(selectors)
             .child(messages)
+            .child(feedback)
+            .when_some(active_dialog, |root, state| {
+                root.child(
+                    ModalDialog::new(
+                        theme,
+                        state,
+                        self.dialog_confirm_focus.clone(),
+                        self.dialog_cancel_focus.clone(),
+                    )
+                    .on_confirm(cx.listener(|this, _, window, cx| {
+                        this.dialog_confirmations += 1;
+                        this.dialog = None;
+                        if let Some(focus) = this.dialog_return_focus.take() {
+                            focus.focus(window);
+                        }
+                        cx.notify();
+                    }))
+                    .on_cancel(cx.listener(|this, _, window, cx| {
+                        this.dialog = None;
+                        if let Some(focus) = this.dialog_return_focus.take() {
+                            focus.focus(window);
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
     }
 }
 
@@ -863,5 +1226,222 @@ mod tests {
             }
             drop(owner);
         }
+    }
+
+    #[gpui::test]
+    fn demo_feedback_exercises_repeated_errors_progress_cancellation_and_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::feedback::ProgressUpdateOutcome;
+
+        let (view, mut visual) = open_demo(cx, 760., 1400.);
+
+        // Repeated worker errors deduplicate into one notification with a repeat badge.
+        let trigger_error = visual
+            .debug_bounds("demo-feedback-trigger-error")
+            .expect("trigger error button")
+            .center();
+        visual.simulate_click(trigger_error, Default::default());
+        visual.simulate_click(trigger_error, Default::default());
+        visual.update(|window, cx| {
+            let demo = view.read(cx);
+            assert_eq!(demo.notifications.len(), 1);
+            assert_eq!(demo.notifications.topmost().unwrap().occurrences(), 2);
+            let _ = window.draw(cx);
+        });
+        let first_id =
+            visual.update(|_, cx| view.read(cx).notifications.topmost().unwrap().id().get());
+        assert_eq!(first_id, 1);
+        assert!(visual.debug_bounds("demo-notification-1-count").is_some());
+        let retry = visual
+            .debug_bounds("demo-notification-1-retry")
+            .expect("retry button")
+            .center();
+        visual.simulate_click(retry, Default::default());
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert_eq!(demo.feedback_retries, 1);
+            assert!(demo.notifications.is_empty());
+        });
+
+        // DeliveryBlocked surfaces a warning with no automatic retry button.
+        let trigger_blocked = visual
+            .debug_bounds("demo-feedback-trigger-blocked")
+            .expect("trigger blocked button")
+            .center();
+        visual.simulate_click(trigger_blocked, Default::default());
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).notifications.len(), 1);
+            let _ = window.draw(cx);
+        });
+        let blocked_id =
+            visual.update(|_, cx| view.read(cx).notifications.topmost().unwrap().id().get());
+        assert_eq!(blocked_id, 2);
+        assert!(visual.debug_bounds("demo-notification-2-retry").is_none());
+        visual.update(|window, cx| {
+            assert!(view.update(cx, |demo, cx| demo.dismiss_active(window, cx)));
+        });
+        visual.update(|_, cx| assert!(view.read(cx).notifications.is_empty()));
+
+        // Start determinate download progress, cancel it, and confirm late errors are ignored.
+        let start_progress = visual
+            .debug_bounds("demo-feedback-start-progress")
+            .expect("start progress button")
+            .center();
+        visual.simulate_click(start_progress, Default::default());
+        let op_id = visual.update(|window, cx| {
+            let id = view.read(cx).progress.active()[0].id();
+            let _ = window.draw(cx);
+            id
+        });
+        assert_eq!(op_id.get(), 1);
+        let cancel_progress = visual
+            .debug_bounds("demo-progress-1-cancel")
+            .expect("cancel progress button")
+            .center();
+        visual.simulate_click(cancel_progress, Default::default());
+        visual.update(|_, cx| {
+            view.update(cx, |demo, _| {
+                assert!(demo.progress.is_empty());
+                assert_eq!(
+                    demo.progress.fail(
+                        op_id,
+                        ServiceFailure::ModelDownloadFailed,
+                        &mut demo.notifications,
+                    ),
+                    ProgressUpdateOutcome::IgnoredStale
+                );
+                assert!(demo.notifications.is_empty());
+            });
+        });
+
+        // Open confirmation dialog, dismiss with Escape, reopen and confirm with Enter.
+        let open_dialog = visual
+            .debug_bounds("demo-feedback-open-dialog")
+            .expect("open dialog button")
+            .center();
+        visual.simulate_click(open_dialog, Default::default());
+        visual.update(|window, cx| {
+            assert!(view.read(cx).dialog.is_some());
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("demo-confirm-dialog-card").is_some());
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert!(demo.dialog.is_none());
+            assert_eq!(demo.dialog_confirmations, 0);
+        });
+        visual.simulate_click(open_dialog, Default::default());
+        visual.update(|window, cx| {
+            view.update(cx, |demo, _| demo.dialog_confirm_focus.focus(window));
+            let _ = window.draw(cx);
+        });
+        visual.simulate_keystrokes("enter");
+        visual.update(|_, cx| {
+            let demo = view.read(cx);
+            assert!(demo.dialog.is_none());
+            assert_eq!(demo.dialog_confirmations, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn component_demo_supports_pointer_free_tab_order_and_control_activation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let (_owner, bridge) = AppOwner::create();
+        let (dashboard, cx) = cx.add_window_view(|window, cx| Dashboard::new(bridge, window, cx));
+        cx.simulate_keystrokes("cmd-shift-c");
+        cx.run_until_parked();
+
+        // Tab from initial name field through every remaining active control in
+        // visual order, skipping all disabled and busy controls.
+        let expected_from_name = [
+            "demo-field-name",
+            "demo-field-email",
+            "demo-toggle-live",
+            "demo-select-model",
+            "demo-select-invalid",
+        ];
+        for (step, expected) in expected_from_name.iter().enumerate() {
+            cx.update(|window, cx| {
+                let demo = dashboard.read(cx).demo_view().read(cx);
+                let focused = match *expected {
+                    "demo-field-name" => demo.name_focus.is_focused(window),
+                    "demo-field-email" => demo.email_focus.is_focused(window),
+                    "demo-toggle-live" => demo.toggle_live_focus.is_focused(window),
+                    "demo-select-model" => demo.select_model_focus.is_focused(window),
+                    "demo-select-invalid" => demo.select_invalid_focus.is_focused(window),
+                    _ => unreachable!(),
+                };
+                assert!(focused, "step {step}: expected focus on {expected}");
+                // Disabled and busy controls must never receive keyboard focus.
+                assert!(!demo.button_disabled_focus.is_focused(window));
+                assert!(!demo.button_busy_focus.is_focused(window));
+                assert!(!demo.disabled_field_focus.is_focused(window));
+                assert!(!demo.busy_field_focus.is_focused(window));
+                assert!(!demo.toggle_disabled_focus.is_focused(window));
+                assert!(!demo.toggle_busy_focus.is_focused(window));
+                assert!(!demo.select_disabled_focus.is_focused(window));
+                assert!(!demo.select_busy_focus.is_focused(window));
+            });
+            if step + 1 < expected_from_name.len() {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+
+        // Operate invalid select purely from the keyboard: open, end, reopen, home.
+        cx.simulate_keystrokes("space");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(demo.select_invalid_open);
+            let nodes = demo.accessible_nodes();
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let select = nodes
+                .iter()
+                .find(|node| node.id == "demo-select-invalid")
+                .unwrap();
+            assert_eq!(select.state.expanded, Some(true));
+        });
+        cx.simulate_keystrokes("end");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert_eq!(demo.select_invalid, Some(2));
+            assert!(!demo.select_invalid_open);
+        });
+        cx.simulate_keystrokes("enter home");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert_eq!(demo.select_invalid, Some(0));
+        });
+
+        // Reverse-tab back to the toggle and flip it via Space without a pointer.
+        cx.simulate_keystrokes("shift-tab shift-tab space");
+        cx.update(|_, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(!demo.live_transcription);
+            let nodes = demo.accessible_nodes();
+            let toggle = nodes
+                .iter()
+                .find(|node| node.id == "demo-toggle-live")
+                .unwrap();
+            assert_eq!(toggle.state.checked, Some(false));
+        });
+
+        // Reverse-tab past fields to the primary button and activate with Enter.
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab enter");
+        cx.update(|window, cx| {
+            let demo = dashboard.read(cx).demo_view().read(cx);
+            assert!(demo.button_primary_focus.is_focused(window));
+            assert_eq!(demo.button_clicks, 1);
+            let nodes = demo.accessible_nodes();
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            // Privacy: typed field values must not appear in accessible names.
+            for node in &nodes {
+                assert!(!node.name.contains(demo.name.value()));
+                assert!(!node.name.contains(demo.email.value()));
+            }
+        });
     }
 }

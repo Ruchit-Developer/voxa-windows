@@ -2,6 +2,8 @@
 mod process;
 // Opt-in lifecycle host. The legacy dictation app remains the default.
 #[cfg(target_os = "macos")]
+mod a11y;
+#[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
 mod controls;
@@ -9,6 +11,8 @@ mod controls;
 mod demo;
 #[cfg(target_os = "macos")]
 mod desktop;
+#[cfg(target_os = "macos")]
+mod feedback;
 #[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
