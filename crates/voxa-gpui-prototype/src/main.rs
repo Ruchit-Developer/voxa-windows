@@ -22,6 +22,8 @@ mod models;
 #[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
+mod output;
+#[cfg(target_os = "macos")]
 mod overlay;
 #[cfg(target_os = "macos")]
 mod preferences;
