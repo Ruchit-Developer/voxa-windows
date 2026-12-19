@@ -1,8 +1,23 @@
-//! Quartz Command-V for the checked destination. Posting provides no
+//! Native macOS platform services, Quartz paste gesture, CoreAudio playback
+//! control, and Apple Events media control.
+//!
+//! Quartz Command-V for the checked destination: posting provides no
 //! acknowledgement from the editor, so never retry a submitted event.
 #![cfg(target_os = "macos")]
+
+pub mod clipboard;
+pub mod lifecycle;
 pub mod media;
+mod objc;
+pub mod platform;
 pub mod playback;
+
+pub use clipboard::{MacOsClipboard, MacOsClipboardLease};
+pub use lifecycle::{
+    ActivationPolicy, BootstrapOptions, LifecycleCallback, LifecycleEvent, LifecycleHandle,
+    LifecycleObserver, MacOsBootstrap, MacOsPlatformServices,
+};
+pub use platform::{MacOsPlatform, MacOsShortcutRegistration, ShortcutBinding};
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
