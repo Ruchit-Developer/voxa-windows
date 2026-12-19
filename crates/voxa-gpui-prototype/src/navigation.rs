@@ -1,3 +1,4 @@
+use crate::demo::ComponentDemo;
 use crate::{
     bridge::{
         AppBridge, BridgeSubscription, CancelRecording, DispatchError, LoadSelectedModel,
@@ -7,7 +8,8 @@ use crate::{
     theme::{StyledText, Theme, ThemeAppearance},
 };
 use gpui::{
-    App, Context, FocusHandle, KeyBinding, Subscription, Window, actions, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, KeyBinding, Subscription, Window, actions, div, prelude::*,
+    px,
 };
 use voxa_core::{
     AppCommand, AppError, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
@@ -15,7 +17,7 @@ use voxa_core::{
 
 // Match the View and application menus in src/mac.m. The prototype owns
 // disposable form drafts only, with no connection to live preferences.
-const SECTIONS: [(&str, &str, &[&str]); 12] = [
+const SECTIONS: [(&str, &str, &[&str]); 13] = [
     ("Home", "1", &[]),
     ("Insights", "2", &[]),
     ("Dictionary", "3", &[]),
@@ -28,7 +30,18 @@ const SECTIONS: [(&str, &str, &[&str]); 12] = [
     ("Output", "0", &[]),
     ("Meetings", "j", &[]),
     ("Settings", ",", &["Sound cues", "Launch at login"]),
+    ("Components", "shift-c", &[]),
 ];
+
+const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
+
+fn key_label(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("shift-") {
+        format!("⌘⇧{}", rest.to_uppercase())
+    } else {
+        format!("⌘{}", key.to_uppercase())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = voxa, no_json)]
@@ -70,6 +83,7 @@ enum Connection {
 pub struct Dashboard {
     active: usize,
     pages: [Page; SECTIONS.len()],
+    demo: Entity<ComponentDemo>,
     bridge: AppBridge,
     snapshot: Option<UiSnapshot>,
     connection: Connection,
@@ -96,11 +110,15 @@ impl Dashboard {
             Page { last_focus, fields }
         });
         pages[0].last_focus.focus(window);
+        let theme = Theme::for_window(window);
+        let demo = cx.new(|cx| ComponentDemo::new(theme, cx));
         let appearance_subscription =
             cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
                 let appearance = ThemeAppearance::from(window.appearance());
                 if this.theme.appearance != appearance {
-                    this.theme = Theme::from_appearance(appearance);
+                    let theme = Theme::from_appearance(appearance);
+                    this.theme = theme;
+                    this.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
                     cx.notify();
                 }
             });
@@ -116,11 +134,12 @@ impl Dashboard {
         Self {
             active: 0,
             pages,
+            demo,
             bridge,
             snapshot: None,
             connection: Connection::Connecting,
             dispatch_error: None,
-            theme: Theme::for_window(window),
+            theme,
             _appearance_subscription: appearance_subscription,
             _subscription: Some(subscription),
         }
@@ -136,6 +155,7 @@ impl Dashboard {
         let theme = Theme::from_appearance(appearance);
         if self.theme != theme {
             self.theme = theme;
+            self.demo.update(cx, |demo, cx| demo.set_theme(theme, cx));
             cx.notify();
         }
     }
@@ -146,7 +166,12 @@ impl Dashboard {
             self.pages[self.active].last_focus = focus;
         }
         self.active = index;
-        self.pages[index].last_focus.focus(window);
+        if index == COMPONENTS_INDEX {
+            self.demo
+                .update(cx, |demo, cx| demo.focus_initial(window, cx));
+        } else {
+            self.pages[index].last_focus.focus(window);
+        }
         cx.notify();
     }
 
@@ -240,6 +265,8 @@ fn action_button(
 impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
+        let demo_active = active == COMPONENTS_INDEX;
+        let demo = self.demo.clone();
         let theme = self.theme;
         let page = &self.pages[active];
         let sidebar = div()
@@ -281,7 +308,7 @@ impl Render for Dashboard {
                     .child(
                         div()
                             .text_token(theme.typography.caption)
-                            .child(format!("⌘{}", key.to_uppercase())),
+                            .child(key_label(key)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
             }));
@@ -423,7 +450,7 @@ impl Render for Dashboard {
             .min_w(px(0.))
             .p(px(theme.spacing.xl))
             .gap(px(theme.spacing.md))
-            .when(page.fields.is_empty(), |panel| {
+            .when(page.fields.is_empty() && !demo_active, |panel| {
                 panel.track_focus(&page.last_focus)
             })
             .child(
@@ -441,49 +468,54 @@ impl Render for Dashboard {
                     .text_token(theme.typography.small)
                     .text_color(theme.palette.text_secondary)
                     .whitespace_normal()
-                    .child(if page.fields.is_empty() {
+                    .child(if demo_active {
+                        "Interactive component gallery • Draft state only."
+                    } else if page.fields.is_empty() {
                         "Navigation preview • Try Settings or Recording to edit a draft."
                     } else {
                         "Preview only • Changes are discarded when you close this window."
                     }),
             )
-            .children(page.fields.iter().enumerate().map(|(i, field)| {
-                let focus = theme.palette.border_focus;
-                div()
-                    .id(field.label)
-                    .debug_selector(|| field.label.to_owned())
-                    .track_focus(&field.focus)
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .cursor_pointer()
-                    .p(px(theme.spacing.md))
-                    .rounded(px(theme.radii.control))
-                    .border_1()
-                    .border_color(theme.palette.border)
-                    .text_token(theme.typography.label)
-                    .text_color(theme.palette.text_primary)
-                    .focus(move |style| style.border_color(focus))
-                    .child(field.label)
-                    .child(if field.checked { "On" } else { "Off" })
-                    // GPUI synthesizes a keyboard click on release, even if focus
-                    // moved to another page during the press. Act once on key down.
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                        let key = &event.keystroke;
-                        if !event.is_held
-                            && !key.modifiers.modified()
-                            && matches!(key.key.as_str(), "space" | "enter")
-                        {
-                            this.toggle(active, i, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, event, _, cx| {
-                        if matches!(event, gpui::ClickEvent::Mouse(_)) {
-                            this.toggle(active, i, cx);
-                        }
-                    }))
-            }))
-            .child(core_panel);
+            .when(demo_active, |panel| panel.child(demo))
+            .when(!demo_active, |panel| {
+                panel.children(page.fields.iter().enumerate().map(|(i, field)| {
+                    let focus = theme.palette.border_focus;
+                    div()
+                        .id(field.label)
+                        .debug_selector(|| field.label.to_owned())
+                        .track_focus(&field.focus)
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .p(px(theme.spacing.md))
+                        .rounded(px(theme.radii.control))
+                        .border_1()
+                        .border_color(theme.palette.border)
+                        .text_token(theme.typography.label)
+                        .text_color(theme.palette.text_primary)
+                        .focus(move |style| style.border_color(focus))
+                        .child(field.label)
+                        .child(if field.checked { "On" } else { "Off" })
+                        // GPUI synthesizes a keyboard click on release, even if focus
+                        // moved to another page during the press. Act once on key down.
+                        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                            let key = &event.keystroke;
+                            if !event.is_held
+                                && !key.modifiers.modified()
+                                && matches!(key.key.as_str(), "space" | "enter")
+                            {
+                                this.toggle(active, i, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, event, _, cx| {
+                            if matches!(event, gpui::ClickEvent::Mouse(_)) {
+                                this.toggle(active, i, cx);
+                            }
+                        }))
+                }))
+            })
+            .when(!demo_active, |panel| panel.child(core_panel));
         div()
             .id("voxa-dashboard")
             .debug_selector(|| "voxa-dashboard".to_owned())
