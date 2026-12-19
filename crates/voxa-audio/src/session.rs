@@ -22,7 +22,8 @@ use std::{
 
 use crate::{
     CaptureConfig, CaptureError, CaptureFrame, CaptureMetrics, CaptureReceiver, CaptureSession,
-    InputSelection, MicrophoneCapture, QueueMetrics, capture_queue, start_capture_selected,
+    InputSelection, MeterConfig, MeterReading, MeterSource, MicrophoneCapture, QueueMetrics,
+    capture_queue_with_meter, start_capture_selected,
 };
 use voxa_platform::Permissions;
 
@@ -146,6 +147,7 @@ pub struct Recording {
     session: RecordingId,
     frames: CaptureReceiver,
     metrics: Arc<QueueMetrics>,
+    meter: MeterSource,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -194,6 +196,20 @@ impl Recording {
     /// True while no audio has been dropped from this recording.
     pub fn is_intact(&self) -> bool {
         self.metrics().is_intact()
+    }
+
+    /// Live input metering source for this recording. Metering is updated by
+    /// the capture callback before bounded queue acceptance, independently of
+    /// transcription and independent of whether the consumer drains frames.
+    /// The source stays readable after the recording ends and signals closure
+    /// after the final reading.
+    pub fn meter_source(&self) -> MeterSource {
+        self.meter.clone()
+    }
+
+    /// Latest bounded-rate metering reading, if any audio has been measured.
+    pub fn latest_meter(&self) -> Option<MeterReading> {
+        self.meter.latest()
     }
 
     // Check after receiving so a read that was already blocked when the
@@ -248,6 +264,7 @@ struct ActiveRecording {
 pub struct AudioRecorder<B: MicrophoneCapture> {
     backend: B,
     config: CaptureConfig,
+    meter_config: MeterConfig,
     queue_capacity: usize,
     last_session: u64,
     active: Option<ActiveRecording>,
@@ -260,6 +277,7 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
         Self {
             backend,
             config: CaptureConfig::CANONICAL,
+            meter_config: MeterConfig::default(),
             queue_capacity: DEFAULT_RECORDING_QUEUE,
             last_session: 0,
             active: None,
@@ -278,6 +296,19 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
     pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.queue_capacity = capacity;
         self
+    }
+
+    /// Override live input metering interval, waveform width and sample rate.
+    /// Invalid configurations are rejected by [`Self::start`] without opening
+    /// the input.
+    pub fn with_meter_config(mut self, config: MeterConfig) -> Self {
+        self.meter_config = config;
+        self
+    }
+
+    /// Configured live input metering format.
+    pub const fn meter_config(&self) -> MeterConfig {
+        self.meter_config
     }
 
     /// The owned microphone backend.
@@ -330,11 +361,13 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
             });
         }
         self.config.validate()?;
+        self.meter_config.validate()?;
         let next = self
             .last_session
             .checked_add(1)
             .ok_or(SessionError::SessionIdsExhausted)?;
-        let (sink, frames) = capture_queue(self.queue_capacity)?;
+        let (sink, frames, meter) =
+            capture_queue_with_meter(self.queue_capacity, self.meter_config)?;
         let metrics = sink.metrics_handle();
         let capture =
             start_capture_selected(permissions, &mut self.backend, selection, self.config, sink)?;
@@ -350,6 +383,7 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
             session,
             frames,
             metrics,
+            meter,
             cancelled,
         })
     }
