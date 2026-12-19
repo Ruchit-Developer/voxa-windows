@@ -1,5 +1,6 @@
 //! Shared, platform-independent contracts for Voxa.
 
+pub mod cleanup;
 mod command;
 pub mod delivery;
 pub mod dispatch;
@@ -19,6 +20,12 @@ mod state;
 pub mod transcript;
 pub mod trigger;
 
+pub use cleanup::{
+    CleanupAvailability, CleanupBackend, CleanupConfig, CleanupDiagnostic, CleanupError,
+    CleanupMode, CleanupOutcome, CleanupRequest, CleanupStatus, CleanupTask, MissingModelBackend,
+    ModelBackendAdapter, ModelCleanupBackend, ModelDescriptor, RejectionReason, RuleBasedCleanup,
+    TranscriptCleaner,
+};
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
 pub use ducking::{
