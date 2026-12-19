@@ -11,7 +11,10 @@
 // Reusable library surface consumed incrementally by later dashboard views.
 #![allow(dead_code)]
 
-use crate::theme::{StyledText, Theme};
+use crate::{
+    a11y::{AccessibilityNode, AccessibleRole, AccessibleState, resolve_name},
+    theme::{StyledText, Theme},
+};
 use gpui::{
     App, ClickEvent, FocusHandle, KeyDownEvent, Keystroke, MouseButton, RenderOnce, SharedString,
     Window, div, prelude::*, px,
@@ -180,7 +183,10 @@ pub struct Button {
     theme: Theme,
     id: SharedString,
     label: SharedString,
+    accessible_name: Option<SharedString>,
+    accessible_description: Option<SharedString>,
     variant: ButtonVariant,
+    compact: bool,
     disabled: bool,
     busy: bool,
     busy_label: Option<SharedString>,
@@ -199,7 +205,10 @@ impl Button {
             theme,
             id: id.into(),
             label: label.into(),
+            accessible_name: None,
+            accessible_description: None,
             variant: ButtonVariant::Primary,
+            compact: false,
             disabled: false,
             busy: false,
             busy_label: None,
@@ -208,8 +217,23 @@ impl Button {
         }
     }
 
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
+    pub fn accessible_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessible_description = Some(description.into());
+        self
+    }
+
     pub fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
+        self
+    }
+
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -234,6 +258,34 @@ impl Button {
     ) -> Self {
         self.on_click = Some(Rc::new(listener));
         self
+    }
+
+    pub fn accessibility(&self) -> AccessibilityNode {
+        let inactive = self.disabled || self.busy;
+        let visible_label = if self.busy {
+            self.busy_label
+                .clone()
+                .unwrap_or_else(|| SharedString::new_static("Working…"))
+        } else {
+            self.label.clone()
+        };
+        let name = resolve_name(
+            self.accessible_name.as_ref(),
+            Some(&visible_label),
+            &self.id,
+        );
+        let mut node = AccessibilityNode::new(self.id.clone(), AccessibleRole::Button, name)
+            .state(AccessibleState {
+                focusable: !inactive,
+                disabled: self.disabled,
+                busy: self.busy,
+                ..Default::default()
+            })
+            .tab_stop(!inactive);
+        if let Some(description) = &self.accessible_description {
+            node = node.description(description.clone());
+        }
+        node
     }
 }
 
@@ -282,12 +334,23 @@ impl RenderOnce for Button {
         let focus_for_click = focus.clone();
         let listener = self.on_click.clone();
         let keyboard_listener = listener.clone();
-        let focus_style = if self.variant == ButtonVariant::Primary && !self.disabled {
-            palette.border_focus
+        let is_primary_accent = self.variant == ButtonVariant::Primary && !self.disabled;
+        let focus_border = if is_primary_accent {
+            palette.text_on_accent
         } else {
-            palette.text_accent
+            palette.border_focus
+        };
+        let focus_shadows = if is_primary_accent {
+            theme.focus_ring_on_accent_shadows()
+        } else {
+            theme.focus_ring_shadows()
         };
         let track_focus = focus.clone();
+        let horizontal_padding = if self.compact {
+            theme.spacing.sm
+        } else {
+            theme.spacing.md
+        };
         div()
             .id(self.id.clone())
             .debug_selector(selector(&self.id))
@@ -296,8 +359,8 @@ impl RenderOnce for Button {
             .flex()
             .items_center()
             .justify_center()
-            .min_h(px(34.))
-            .px(px(theme.spacing.md))
+            .when(!self.compact, |element| element.min_h(px(34.)))
+            .px(px(horizontal_padding))
             .py(px(theme.spacing.xs))
             .rounded(px(theme.radii.control))
             .border_1()
@@ -312,15 +375,18 @@ impl RenderOnce for Button {
             .whitespace_nowrap()
             .when(self.disabled, |element| element.opacity(0.6))
             .when(self.busy, |element| element.opacity(0.8))
-            .when(
-                self.variant == ButtonVariant::Primary && !self.disabled,
-                |element| element.opacity(if self.busy { 0.8 } else { 1.0 }),
-            )
+            .when(is_primary_accent, |element| {
+                element.opacity(if self.busy { 0.8 } else { 1.0 })
+            })
             .when(!inactive, |element| {
                 element
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .focus(move |style| style.border_color(focus_style))
+                    .focus(move |style| {
+                        style
+                            .border_color(focus_border)
+                            .shadow(focus_shadows.clone())
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, _| {
                         focus_for_click.focus(window);
                     })
@@ -354,6 +420,8 @@ pub struct TextField {
     theme: Theme,
     id: SharedString,
     label: Option<SharedString>,
+    accessible_name: Option<SharedString>,
+    accessible_description: Option<SharedString>,
     state: TextFieldState,
     placeholder: SharedString,
     focus: FocusHandle,
@@ -375,6 +443,8 @@ impl TextField {
             theme,
             id: id.into(),
             label: None,
+            accessible_name: None,
+            accessible_description: None,
             state,
             placeholder: SharedString::default(),
             focus,
@@ -388,6 +458,16 @@ impl TextField {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
+    pub fn accessible_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessible_description = Some(description.into());
         self
     }
 
@@ -423,6 +503,29 @@ impl TextField {
         self.on_change = Some(Rc::new(listener));
         self
     }
+
+    pub fn accessibility(&self) -> AccessibilityNode {
+        let inactive = self.disabled || self.busy;
+        let fallback = if !self.placeholder.trim().is_empty() {
+            &self.placeholder
+        } else {
+            &self.id
+        };
+        let name = resolve_name(self.accessible_name.as_ref(), self.label.as_ref(), fallback);
+        let mut node = AccessibilityNode::new(self.id.clone(), AccessibleRole::TextField, name)
+            .state(AccessibleState {
+                focusable: !inactive,
+                disabled: self.disabled,
+                busy: self.busy,
+                invalid: self.invalid,
+                ..Default::default()
+            })
+            .tab_stop(!inactive);
+        if let Some(description) = &self.accessible_description {
+            node = node.description(description.clone());
+        }
+        node
+    }
 }
 
 impl RenderOnce for TextField {
@@ -453,6 +556,7 @@ impl RenderOnce for TextField {
         } else {
             palette.text_primary
         };
+        let focus_shadows = theme.focus_ring_shadows();
         let input = div()
             .id(input_id.clone())
             .debug_selector(selector(&input_id))
@@ -484,11 +588,13 @@ impl RenderOnce for TextField {
                 element
                     .cursor_text()
                     .focus(move |style| {
-                        style.border_color(if self.invalid {
-                            palette.danger
-                        } else {
-                            palette.border_focus
-                        })
+                        style
+                            .border_color(if self.invalid {
+                                palette.danger
+                            } else {
+                                palette.border_focus
+                            })
+                            .shadow(focus_shadows.clone())
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, _| {
                         focus_for_click.focus(window);
@@ -572,6 +678,8 @@ pub struct Toggle {
     theme: Theme,
     id: SharedString,
     label: SharedString,
+    accessible_name: Option<SharedString>,
+    accessible_description: Option<SharedString>,
     checked: bool,
     focus: FocusHandle,
     disabled: bool,
@@ -592,6 +700,8 @@ impl Toggle {
             theme,
             id: id.into(),
             label: label.into(),
+            accessible_name: None,
+            accessible_description: None,
             checked,
             focus,
             disabled: false,
@@ -599,6 +709,16 @@ impl Toggle {
             busy_label: None,
             on_click: None,
         }
+    }
+
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
+    pub fn accessible_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessible_description = Some(description.into());
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -623,6 +743,24 @@ impl Toggle {
         self.on_click = Some(Rc::new(listener));
         self
     }
+
+    pub fn accessibility(&self) -> AccessibilityNode {
+        let inactive = self.disabled || self.busy;
+        let name = resolve_name(self.accessible_name.as_ref(), Some(&self.label), &self.id);
+        let mut node = AccessibilityNode::new(self.id.clone(), AccessibleRole::Switch, name)
+            .state(AccessibleState {
+                focusable: !inactive,
+                disabled: self.disabled,
+                busy: self.busy,
+                checked: Some(self.checked),
+                ..Default::default()
+            })
+            .tab_stop(!inactive);
+        if let Some(description) = &self.accessible_description {
+            node = node.description(description.clone());
+        }
+        node
+    }
 }
 
 impl RenderOnce for Toggle {
@@ -644,6 +782,7 @@ impl RenderOnce for Toggle {
         } else {
             SharedString::new_static("Off")
         };
+        let focus_shadows = theme.focus_ring_shadows();
         div()
             .id(self.id.clone())
             .debug_selector(selector(&self.id))
@@ -674,7 +813,11 @@ impl RenderOnce for Toggle {
                 element
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.surface_hover))
-                    .focus(move |style| style.border_color(palette.border_focus))
+                    .focus(move |style| {
+                        style
+                            .border_color(palette.border_focus)
+                            .shadow(focus_shadows.clone())
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, _| {
                         focus_for_click.focus(window);
                     })
@@ -758,6 +901,8 @@ pub struct Select {
     theme: Theme,
     id: SharedString,
     label: Option<SharedString>,
+    accessible_name: Option<SharedString>,
+    accessible_description: Option<SharedString>,
     placeholder: SharedString,
     options: Vec<SharedString>,
     selected: Option<usize>,
@@ -777,6 +922,8 @@ impl Select {
             theme,
             id: id.into(),
             label: None,
+            accessible_name: None,
+            accessible_description: None,
             placeholder: SharedString::new_static("Select…"),
             options: Vec::new(),
             selected: None,
@@ -793,6 +940,16 @@ impl Select {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
+    pub fn accessible_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessible_description = Some(description.into());
         self
     }
 
@@ -850,6 +1007,51 @@ impl Select {
     ) -> Self {
         self.on_select = Some(Rc::new(listener));
         self
+    }
+
+    pub fn accessibility(&self) -> AccessibilityNode {
+        let inactive = self.disabled || self.busy;
+        let fallback = if !self.placeholder.trim().is_empty() {
+            &self.placeholder
+        } else {
+            &self.id
+        };
+        let name = resolve_name(self.accessible_name.as_ref(), self.label.as_ref(), fallback);
+        let mut node = AccessibilityNode::new(self.id.clone(), AccessibleRole::ComboBox, name)
+            .state(AccessibleState {
+                focusable: !inactive,
+                disabled: self.disabled,
+                busy: self.busy,
+                invalid: self.invalid,
+                expanded: Some(self.expanded && !inactive),
+                ..Default::default()
+            })
+            .tab_stop(!inactive);
+        if let Some(description) = &self.accessible_description {
+            node = node.description(description.clone());
+        }
+        node
+    }
+
+    pub fn option_accessibility(&self) -> Vec<AccessibilityNode> {
+        if !self.expanded || self.disabled || self.busy {
+            return Vec::new();
+        }
+        self.options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                AccessibilityNode::new(
+                    format!("{}-option-{index}", self.id),
+                    AccessibleRole::Option,
+                    option.clone(),
+                )
+                .state(AccessibleState {
+                    selected: Some(self.selected == Some(index)),
+                    ..Default::default()
+                })
+            })
+            .collect()
     }
 }
 
@@ -947,6 +1149,7 @@ impl RenderOnce for Select {
             Some(0) | None => option_count.saturating_sub(1),
             Some(index) => index - 1,
         };
+        let focus_shadows = theme.focus_ring_shadows();
         div()
             .id(self.id.clone())
             .debug_selector(selector(&self.id))
@@ -1004,11 +1207,13 @@ impl RenderOnce for Select {
                             .cursor_pointer()
                             .hover(move |style| style.bg(palette.surface_hover))
                             .focus(move |style| {
-                                style.border_color(if self.invalid {
-                                    palette.danger
-                                } else {
-                                    palette.border_focus
-                                })
+                                style
+                                    .border_color(if self.invalid {
+                                        palette.danger
+                                    } else {
+                                        palette.border_focus
+                                    })
+                                    .shadow(focus_shadows.clone())
                             })
                             .on_mouse_down(MouseButton::Left, move |_, window, _| {
                                 focus_for_click.focus(window);
@@ -1054,6 +1259,24 @@ impl RenderOnce for Select {
                                             listener(
                                                 &SelectOptionClick {
                                                     index: previous_index,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    "home" if self.expanded && option_count > 0 => {
+                                        cx.stop_propagation();
+                                        if let Some(listener) = &keyboard_select {
+                                            listener(&SelectOptionClick { index: 0 }, window, cx);
+                                        }
+                                    }
+                                    "end" if self.expanded && option_count > 0 => {
+                                        cx.stop_propagation();
+                                        if let Some(listener) = &keyboard_select {
+                                            listener(
+                                                &SelectOptionClick {
+                                                    index: option_count - 1,
                                                 },
                                                 window,
                                                 cx,
@@ -1145,6 +1368,14 @@ impl ValidationMessage {
     ) -> Self {
         Self::new(theme, id, message, ValidationKind::Hint)
     }
+
+    pub fn accessibility(&self) -> AccessibilityNode {
+        let role = match self.kind {
+            ValidationKind::Error | ValidationKind::Warning => AccessibleRole::Alert,
+            ValidationKind::Hint => AccessibleRole::Status,
+        };
+        AccessibilityNode::new(self.id.clone(), role, self.message.clone())
+    }
 }
 
 impl RenderOnce for ValidationMessage {
@@ -1230,6 +1461,84 @@ mod tests {
             ..Keystroke::default()
         };
         assert!(!state.apply_key(&newline));
+        assert!(!state.apply_key(&Keystroke::parse("tab").unwrap()));
+        assert!(!state.apply_key(&Keystroke::parse("shift-tab").unwrap()));
         assert_eq!(state.value(), "");
+    }
+
+    #[gpui::test]
+    fn controls_expose_accessible_names_roles_and_states(cx: &mut gpui::TestAppContext) {
+        let theme = Theme::light();
+        let (btn_node, busy_btn_node, field_node, toggle_node, select_node, msg_node) =
+            cx.update(|cx| {
+                let button = Button::new(theme, "save-btn", "Save", cx.focus_handle())
+                    .accessible_description("Saves the current draft");
+                let busy_button = Button::new(theme, "sync-btn", "Sync", cx.focus_handle())
+                    .busy(true)
+                    .busy_label("Syncing…");
+                let field = TextField::new(
+                    theme,
+                    "secret-field",
+                    TextFieldState::new("private user draft"),
+                    cx.focus_handle(),
+                )
+                .label("Display name")
+                .invalid(true);
+                let toggle = Toggle::new(
+                    theme,
+                    "live-toggle",
+                    "Live transcription",
+                    true,
+                    cx.focus_handle(),
+                );
+                let select = Select::new(theme, "model-select", cx.focus_handle())
+                    .label("Speech model")
+                    .options(["Parakeet English", "Whisper Base"])
+                    .selected(Some(0))
+                    .expanded(true);
+                let select_options = select.option_accessibility();
+                let msg = ValidationMessage::error(theme, "err-msg", "Enter a valid address.");
+                (
+                    button.accessibility(),
+                    busy_button.accessibility(),
+                    field.accessibility(),
+                    toggle.accessibility(),
+                    (select.accessibility(), select_options),
+                    msg.accessibility(),
+                )
+            });
+
+        let (select_node, select_options) = select_node;
+
+        assert_eq!(btn_node.role, AccessibleRole::Button);
+        assert_eq!(btn_node.name, "Save");
+        assert_eq!(
+            btn_node.description.as_ref().map(SharedString::as_ref),
+            Some("Saves the current draft")
+        );
+        assert!(btn_node.tab_stop && btn_node.state.focusable);
+
+        assert_eq!(busy_btn_node.name, "Syncing…");
+        assert!(busy_btn_node.state.busy);
+        assert!(!busy_btn_node.tab_stop && !busy_btn_node.state.focusable);
+
+        assert_eq!(field_node.role, AccessibleRole::TextField);
+        assert_eq!(field_node.name, "Display name");
+        assert!(!field_node.name.contains("private user draft"));
+        assert!(field_node.state.invalid && field_node.tab_stop);
+
+        assert_eq!(toggle_node.role, AccessibleRole::Switch);
+        assert_eq!(toggle_node.state.checked, Some(true));
+
+        assert_eq!(select_node.role, AccessibleRole::ComboBox);
+        assert_eq!(select_node.state.expanded, Some(true));
+        assert_eq!(select_options.len(), 2);
+        assert_eq!(select_options[0].role, AccessibleRole::Option);
+        assert_eq!(select_options[0].state.selected, Some(true));
+        assert_eq!(select_options[1].state.selected, Some(false));
+
+        assert_eq!(msg_node.role, AccessibleRole::Alert);
+        assert_eq!(msg_node.name, "Enter a valid address.");
+        assert!(!msg_node.tab_stop);
     }
 }
