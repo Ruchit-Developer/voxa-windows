@@ -3,6 +3,7 @@
 mod command;
 pub mod delivery;
 pub mod dispatch;
+pub mod ducking;
 mod event;
 pub mod lifecycle;
 pub mod overlay;
@@ -16,6 +17,10 @@ pub mod trigger;
 
 pub use command::{AppCommand, CommandError, CommandOutcome};
 pub use delivery::{DeliveryGate, PendingDelivery};
+pub use ducking::{
+    DuckingControl, DuckingOutcome, DuckingTransition, PLAYBACK_STEP_TOLERANCE, PlaybackDucker,
+    RestoreOutcome,
+};
 pub use event::{AppEvent, InputChange};
 pub use lifecycle::{ApplicationLifecycle, ReopenAction};
 pub use preview::{Preview, PreviewPublisher, PreviewSource, PreviewSubscription, PreviewText};
