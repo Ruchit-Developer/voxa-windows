@@ -37,6 +37,12 @@
 //! without truncating retry data, replay yields the exact same PCM sequence
 //! after worker death, and cleanup removes temporary audio after success,
 //! cancellation or expiry.
+//!
+//! [`VoiceActivityDetector`] publishes speech boundaries from captured frames
+//! with configurable pre-roll and end-of-speech silence independently of the
+//! speech worker. Pre-roll frames are returned with each speech start so word
+//! onsets are not clipped, short pauses do not emit false stops, and an end
+//! boundary is reported only after the configured trailing silence or a flush.
 
 #![forbid(unsafe_code)]
 
@@ -62,6 +68,13 @@ pub use retention::{
 mod session;
 pub use session::{
     AudioRecorder, DEFAULT_RECORDING_QUEUE, RecorderState, Recording, RecordingId, SessionError,
+};
+
+mod vad;
+pub use vad::{
+    DEFAULT_VAD_END_OF_SPEECH, DEFAULT_VAD_PRE_ROLL, DEFAULT_VAD_THRESHOLD, MAX_VAD_END_OF_SPEECH,
+    MAX_VAD_PRE_ROLL, SpeechEnd, SpeechEndReason, SpeechStart, VadConfig, VadError, VadEvent,
+    VoiceActivityDetector,
 };
 
 use std::{
