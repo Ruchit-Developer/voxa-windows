@@ -177,8 +177,6 @@ mod native {
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, desired, &mut handle) };
         if status == ERROR_SUCCESS && !handle.is_null() {
             Ok(handle)
-        } else if status == ERROR_FILE_NOT_FOUND {
-            Err(Unavailable::TemporarilyUnavailable)
         } else {
             Err(Unavailable::TemporarilyUnavailable)
         }
@@ -228,8 +226,10 @@ mod native {
             return Err(Unavailable::TemporarilyUnavailable);
         }
         let units: Vec<u16> = buffer
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .take_while(|unit| *unit != 0)
             .collect();
         String::from_utf16(&units)
