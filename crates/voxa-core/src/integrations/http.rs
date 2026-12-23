@@ -1,9 +1,11 @@
 //! Transport-independent HTTP/1.1 parsing, formatting and local access controls.
 
 use super::{IntegrationError, MAX_BODY_BYTES, MAX_HEADER_BYTES};
+#[cfg(unix)]
+use std::io;
 use std::{
     fmt,
-    io::{self, BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read},
     net::SocketAddr,
 };
 
