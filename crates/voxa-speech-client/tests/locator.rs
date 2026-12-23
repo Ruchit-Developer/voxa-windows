@@ -1,6 +1,8 @@
 //! Integration tests for trusted speech worker discovery and compatibility
 //! checks across desktop packaging layouts.
 
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -9,8 +11,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-#[cfg(unix)]
-use std::time::Duration;
 use voxa_speech_client::{InstallLayout, WorkerLocator, WorkerLocatorError};
 #[cfg(unix)]
 use voxa_speech_protocol::{PROTOCOL_VERSION, ProtocolError};

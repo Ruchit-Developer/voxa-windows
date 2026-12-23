@@ -207,6 +207,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn toggle_twice_creates_and_removes_only_the_owned_entry() {
         let dir = TempDir::new();
