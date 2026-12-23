@@ -14,10 +14,22 @@ default = []
 parakeet = ["voxa-speech-engine/parakeet"]
 # Parakeet inference with the Metal backend enabled where supported.
 parakeet-metal = ["parakeet", "voxa-speech-engine/parakeet-metal"]
+# Parakeet inference with CUDA acceleration (Windows and Linux NVIDIA GPUs).
+parakeet-cuda = ["parakeet", "voxa-speech-engine/parakeet-cuda"]
+# Parakeet inference with Vulkan acceleration (Windows and Linux GPUs).
+parakeet-vulkan = ["parakeet", "voxa-speech-engine/parakeet-vulkan"]
+# Parakeet inference with ROCm / HIP acceleration (Linux AMD GPUs).
+parakeet-rocm = ["parakeet", "voxa-speech-engine/parakeet-rocm"]
 # Real Whisper inference through the isolated worker (CPU path).
 whisper = ["voxa-speech-engine/whisper"]
 # Whisper inference with the Metal backend enabled where supported.
 whisper-metal = ["whisper", "voxa-speech-engine/whisper-metal"]
+# Whisper inference with CUDA acceleration (Windows and Linux NVIDIA GPUs).
+whisper-cuda = ["whisper", "voxa-speech-engine/whisper-cuda"]
+# Whisper inference with Vulkan acceleration (Windows and Linux GPUs).
+whisper-vulkan = ["whisper", "voxa-speech-engine/whisper-vulkan"]
+# Whisper inference with ROCm / HIP acceleration (Linux AMD GPUs).
+whisper-rocm = ["whisper", "voxa-speech-engine/whisper-rocm"]
 
 [dev-dependencies]
 voxa-core.workspace = true
