@@ -8,8 +8,9 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
+#[cfg(unix)]
+use std::time::Duration;
 use voxa_speech_client::{InstallLayout, WorkerLocator, WorkerLocatorError};
 #[cfg(unix)]
 use voxa_speech_protocol::{PROTOCOL_VERSION, ProtocolError};
