@@ -26,6 +26,7 @@ voxa-speech-engine = { path = "crates/voxa-speech-engine" }
 voxa-models = { path = "crates/voxa-models" }
 voxa-platform = { path = "crates/voxa-platform" }
 voxa-platform-macos = { path = "crates/voxa-platform-macos" }
+voxa-platform-windows = { path = "crates/voxa-platform-windows" }
 anyhow = "1"
 async-channel = "2"
 cc = "1"

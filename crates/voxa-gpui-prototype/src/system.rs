@@ -5,17 +5,19 @@
 //! All native calls run on the main thread. No paths, menu contents or raw OS
 //! error strings enter diagnostics.
 
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
-use voxa_platform::{
-    Capability, Fallback, Platform, Unavailable,
-    tray::{TrayAction, TrayController},
-};
-use voxa_platform_macos::{MacOsPlatform, MacOsTray};
+#[cfg(target_os = "macos")]
+use voxa_platform::tray::TrayController;
+use voxa_platform::{Capability, Fallback, Platform, Unavailable, tray::TrayAction};
+#[cfg(target_os = "macos")]
+use voxa_platform_macos::{MacOsPlatform as HostPlatform, MacOsTray};
+#[cfg(target_os = "windows")]
+use voxa_platform_windows::WindowsPlatform as HostPlatform;
 
-use crate::{
-    preferences::{CapabilityAvailability, GeneralCapabilities},
-    startup::{TrayInstallOutcome, install_tray},
-};
+use crate::preferences::{CapabilityAvailability, GeneralCapabilities};
+#[cfg(target_os = "macos")]
+use crate::startup::{TrayInstallOutcome, install_tray};
 
 /// Translate a platform probe result into a settings-view capability status.
 pub fn capability_availability(
@@ -55,8 +57,8 @@ const fn fallback_copy(fallback: Fallback) -> &'static str {
     }
 }
 
-/// Passive capability snapshot for General Preferences on the macOS host.
-pub fn probe_general_capabilities(platform: &MacOsPlatform) -> GeneralCapabilities {
+/// Passive capability snapshot for General Preferences on the desktop host.
+pub fn probe_general_capabilities(platform: &HostPlatform) -> GeneralCapabilities {
     let launch_probe = platform.probe(Capability::LaunchAtLogin);
     let launch_at_login = capability_availability(
         launch_probe,
@@ -86,12 +88,14 @@ pub fn probe_general_capabilities(platform: &MacOsPlatform) -> GeneralCapabiliti
     }
 }
 
-/// Owns the installed menu-bar tray for the host process. Dropping it removes
-/// the status item and invalidates any pending menu callback.
+/// Owns the installed menu-bar / system tray for the host process. Dropping it
+/// removes the status item and invalidates any pending menu callback.
+#[cfg(target_os = "macos")]
 pub struct SystemTrayHost {
     controller: Mutex<TrayController<MacOsTray>>,
 }
 
+#[cfg(target_os = "macos")]
 impl SystemTrayHost {
     /// Install the menu-bar tray. When unsupported, return `None`; the host
     /// keeps the dashboard reachable from the Dock instead of hiding with no
@@ -116,10 +120,28 @@ impl SystemTrayHost {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for SystemTrayHost {
     fn drop(&mut self) {
         self.uninstall();
     }
+}
+
+/// Windows tray host placeholder until a Win32 notify-icon adapter lands.
+/// Returning `None` keeps the dashboard visible instead of hiding with no way
+/// back.
+#[cfg(target_os = "windows")]
+pub struct SystemTrayHost;
+
+#[cfg(target_os = "windows")]
+impl SystemTrayHost {
+    pub fn install(
+        _action_sink: std::sync::Arc<dyn Fn(TrayAction) + Send + Sync + 'static>,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub fn uninstall(&self) {}
 }
 
 #[cfg(test)]
@@ -156,9 +178,10 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn probe_general_capabilities_uses_launch_at_login_support() {
-        let platform = MacOsPlatform::new();
+        let platform = HostPlatform::new();
         let capabilities = probe_general_capabilities(&platform);
         assert!(capabilities.launch_at_login.is_available());
         assert_eq!(

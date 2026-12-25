@@ -9,9 +9,14 @@ async-channel = { workspace = true }
 voxa-core = { workspace = true }
 voxa-platform = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 gpui = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 voxa-platform-macos = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
+voxa-platform-windows = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

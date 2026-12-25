@@ -2165,6 +2165,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
     #[test]
     fn store_rejects_symlink_paths_for_read_and_write() {
         let dir = TempDir::new("symlink");

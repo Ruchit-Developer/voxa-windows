@@ -13,7 +13,10 @@ use std::{
 };
 use voxa_core::{ApplicationLifecycle, lifecycle::Services, overlay::OverlayCapabilities};
 use voxa_platform::tray::TrayAction;
-use voxa_platform_macos::MacOsPlatform;
+#[cfg(target_os = "macos")]
+use voxa_platform_macos::MacOsPlatform as HostPlatform;
+#[cfg(target_os = "windows")]
+use voxa_platform_windows::WindowsPlatform as HostPlatform;
 
 use crate::{
     bridge::{AppBridge, SnapshotUpdate},
@@ -34,7 +37,7 @@ fn open(
     cx: &mut App,
     bridge: &AppBridge,
     windows: &RefCell<DesktopWindows>,
-    platform: &Rc<RefCell<MacOsPlatform>>,
+    platform: &Rc<RefCell<HostPlatform>>,
     capabilities: crate::preferences::GeneralCapabilities,
 ) {
     let layout = LayoutTokens::standard();
@@ -80,7 +83,7 @@ struct GpuiWindowSurface<'a> {
     cx: &'a mut App,
     bridge: &'a AppBridge,
     windows: &'a RefCell<DesktopWindows>,
-    platform: &'a Rc<RefCell<MacOsPlatform>>,
+    platform: &'a Rc<RefCell<HostPlatform>>,
     capabilities: crate::preferences::GeneralCapabilities,
 }
 
@@ -114,7 +117,7 @@ fn reopen(
     lifecycle: &RefCell<ApplicationLifecycle>,
     bridge: &AppBridge,
     windows: &RefCell<DesktopWindows>,
-    platform: &Rc<RefCell<MacOsPlatform>>,
+    platform: &Rc<RefCell<HostPlatform>>,
     capabilities: crate::preferences::GeneralCapabilities,
 ) {
     let mut surface = GpuiWindowSurface {
@@ -140,7 +143,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let platform = Rc::new(RefCell::new(MacOsPlatform::new()));
+    let platform = Rc::new(RefCell::new(HostPlatform::new()));
     let capabilities = {
         let platform = platform.borrow();
         probe_general_capabilities(&platform)

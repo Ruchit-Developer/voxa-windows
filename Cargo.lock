@@ -6070,6 +6070,7 @@ dependencies = [
  "voxa-core",
  "voxa-platform",
  "voxa-platform-macos",
+ "voxa-platform-windows",
 ]
 
 [[package]]

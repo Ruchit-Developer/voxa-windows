@@ -72,5 +72,5 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --locked -p voxa-speech
       - name: Test GPUI prototype
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' || runner.os == 'Windows'
         run: cargo test --locked -p voxa-gpui-prototype
