@@ -150,8 +150,9 @@ SHARED = {
     "voxa-core",
     "voxa-platform",
     "voxa-platform-macos",
+    "voxa-platform-windows",
 }
-ROOT_DEPS = SHARED - {"voxa-audio", "voxa-models", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
+ROOT_DEPS = SHARED - {"voxa-audio", "voxa-models", "voxa-speech-client", "voxa-speech-engine", "voxa-speech-protocol", "voxa-speech-transport", "voxa-platform", "voxa-platform-macos", "voxa-platform-windows", "cc", "gpui", "raw-window-handle", "transcribe-cpp"}
 MACOS_DEPS = {"voxa-platform-macos", "gpui", "raw-window-handle", "transcribe-cpp"}
 PLATFORM_LIBRARIES = {
     "ashpd",
