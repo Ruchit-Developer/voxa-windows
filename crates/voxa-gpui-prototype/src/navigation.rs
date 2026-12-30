@@ -168,11 +168,9 @@ pub fn bind_keys(cx: &mut App) {
         }),
     );
     #[cfg(target_os = "windows")]
-    cx.bind_keys(
-        SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
-            KeyBinding::new(&format!("ctrl-{key}"), Navigate(index), None)
-        }),
-    );
+    cx.bind_keys(SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
+        KeyBinding::new(&format!("ctrl-{key}"), Navigate(index), None)
+    }));
 }
 
 struct Field {
