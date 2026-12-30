@@ -74,3 +74,13 @@ jobs:
       - name: Test GPUI prototype
         if: runner.os == 'macOS' || runner.os == 'Windows'
         run: cargo test --locked -p voxa-gpui-prototype
+      - name: Build Windows GPUI prototype executable
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p voxa-gpui-prototype
+      - name: Upload Windows GPUI prototype executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxa-gpui-prototype-windows
+          path: target/debug/voxa-gpui-prototype.exe
+          if-no-files-found: error
