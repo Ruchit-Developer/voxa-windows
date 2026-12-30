@@ -193,7 +193,10 @@ pub fn run() -> ExitCode {
     });
     app.run(move |cx| {
         navigation::bind_keys(cx);
+        #[cfg(not(target_os = "windows"))]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        #[cfg(target_os = "windows")]
+        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Install AppKit's status item only after GPUI has initialized NSApp.
         let tray_host = Rc::new(SystemTrayHost::install(tray_actions));
@@ -224,8 +227,11 @@ pub fn run() -> ExitCode {
         })
         .detach();
         if let CloseBehavior::KeepDashboardVisible { fallback } = close_behavior(tray_available) {
-            // No tray: the dashboard remains reachable from the Dock and the
-            // application menu. Do not hide the app.
+            // No tray: keep the dashboard visible so the user always has a
+            // way back to the app.
+            #[cfg(target_os = "windows")]
+            eprintln!("System tray unavailable ({fallback:?}); open Voxa from the Taskbar.");
+            #[cfg(not(target_os = "windows"))]
             eprintln!("System tray unavailable ({fallback:?}); open Voxa from the Dock.");
         }
         // Keep startup resources alive until GPUI releases this task on quit.

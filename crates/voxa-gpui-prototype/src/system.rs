@@ -42,14 +42,48 @@ pub fn capability_availability(
 const fn fallback_copy(fallback: Fallback) -> &'static str {
     match fallback {
         Fallback::LaunchManually => {
-            "Start Voxa manually or configure Login Items in System Settings."
+            #[cfg(target_os = "windows")]
+            {
+                "Start Voxa manually or configure Startup apps in Windows Settings."
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                "Start Voxa manually or configure Login Items in System Settings."
+            }
         }
-        Fallback::OpenFromDock => "Open Voxa from the Dock or application menu.",
-        Fallback::OpenSystemSettingsManually => "Open System Settings manually.",
+        Fallback::OpenFromDock => {
+            #[cfg(target_os = "windows")]
+            {
+                "Open Voxa from the Taskbar or Start menu."
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                "Open Voxa from the Dock or application menu."
+            }
+        }
+        Fallback::OpenSystemSettingsManually => {
+            #[cfg(target_os = "windows")]
+            {
+                "Open Windows Settings manually."
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                "Open System Settings manually."
+            }
+        }
         Fallback::AdjustPlaybackManually => "Adjust output volume manually.",
         Fallback::PauseMediaManually => "Pause playback manually before recording.",
         Fallback::SelectTextManually => "Copy-only fallback remains available.",
-        Fallback::ReviewPermission(_) => "Review the permission in System Settings.",
+        Fallback::ReviewPermission(_) => {
+            #[cfg(target_os = "windows")]
+            {
+                "Review the permission in Windows Settings."
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                "Review the permission in System Settings."
+            }
+        }
         Fallback::SelectAnotherShortcut => "Choose another shortcut.",
         Fallback::UseAppControls => "Use the window controls instead.",
         Fallback::ImportAudioFile => "Import an audio file instead.",
@@ -62,6 +96,9 @@ pub fn probe_general_capabilities(platform: &HostPlatform) -> GeneralCapabilitie
     let launch_probe = platform.probe(Capability::LaunchAtLogin);
     let launch_at_login = capability_availability(
         launch_probe,
+        #[cfg(target_os = "windows")]
+        "Launch at login is unavailable on this Windows PC.",
+        #[cfg(not(target_os = "windows"))]
         "Launch at login is unavailable on this Mac.",
         Capability::LaunchAtLogin.fallback(launch_probe.err().unwrap_or(Unavailable::Unsupported)),
     );

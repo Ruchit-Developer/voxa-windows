@@ -101,10 +101,21 @@ impl SystemActions {
 }
 
 fn key_label(key: &str) -> String {
-    if let Some(rest) = key.strip_prefix("shift-") {
-        format!("⌘⇧{}", rest.to_uppercase())
-    } else {
-        format!("⌘{}", key.to_uppercase())
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(rest) = key.strip_prefix("shift-") {
+            format!("Ctrl+Shift+{}", rest.to_uppercase())
+        } else {
+            format!("Ctrl+{}", key.to_uppercase())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(rest) = key.strip_prefix("shift-") {
+            format!("⌘⇧{}", rest.to_uppercase())
+        } else {
+            format!("⌘{}", key.to_uppercase())
+        }
     }
 }
 
@@ -145,9 +156,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-[", PreviousSection, None),
         KeyBinding::new("f6", ToggleRegionFocus, None),
     ]);
+    #[cfg(target_os = "windows")]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-]", NextSection, None),
+        KeyBinding::new("ctrl-[", PreviousSection, None),
+    ]);
     cx.bind_keys(
         SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
             KeyBinding::new(&format!("cmd-{key}"), Navigate(index), None)
+        }),
+    );
+    #[cfg(target_os = "windows")]
+    cx.bind_keys(
+        SECTIONS.iter().enumerate().map(|(index, (_, key, _))| {
+            KeyBinding::new(&format!("ctrl-{key}"), Navigate(index), None)
         }),
     );
 }

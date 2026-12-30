@@ -9,8 +9,11 @@
 
 use gpui::{BoxShadow, FontWeight, Rgba, Styled, Window, WindowAppearance, point, px};
 
-/// System UI font family shared by the macOS GPUI surface.
+/// System UI font family shared by the GPUI surface.
+#[cfg(not(target_os = "windows"))]
 pub const SYSTEM_FONT: &str = ".SystemUIFont";
+#[cfg(target_os = "windows")]
+pub const SYSTEM_FONT: &str = "Segoe UI";
 
 /// Coarse appearance selected from the operating system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
